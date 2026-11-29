@@ -356,6 +356,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "wifiInfo" -> result.success(currentWifiInfo())
                     "requestWifiPermission" -> handleRequestWifiPermission(result)
                     "openLocationSettings" -> handleOpenLocationSettings(result)
+                    "openNotificationSettings" -> handleOpenNotificationSettings(result)
                     "recheckHomeWifi" -> handleRecheckHomeWifi(result)
                     "forceResumeFromWifi" -> handleForceResumeFromWifi(result)
                     "filesDir" -> result.success(filesDir.absolutePath)
@@ -804,6 +805,25 @@ class MainActivity : FlutterFragmentActivity() {
         result.success(true)
     }
 
+    private fun handleOpenNotificationSettings(result: MethodChannel.Result) {
+        runCatching {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                    putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                    putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, TachyonVpnService.CHANNEL_ID)
+                }
+            } else {
+                Intent("android.settings.APP_NOTIFICATION_SETTINGS").apply {
+                    putExtra("app_package", packageName)
+                    putExtra("app_uid", applicationInfo.uid)
+                }
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        }
+        result.success(true)
+    }
+
     private fun handleRecheckHomeWifi(result: MethodChannel.Result) {
         if (TunnelStateHolder.state == TunnelStateHolder.State.Running ||
             TunnelStateHolder.state == TunnelStateHolder.State.Starting ||
@@ -1013,9 +1033,11 @@ class MainActivity : FlutterFragmentActivity() {
                 ArrayList(disallowedApps),
             )
         }
+        val alreadyActive = TunnelStateHolder.state == TunnelStateHolder.State.Running ||
+            TunnelStateHolder.state == TunnelStateHolder.State.Starting
         TunnelStateHolder.serverName = serverName
         TunnelStateHolder.update(TunnelStateHolder.State.Starting, null)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (!alreadyActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
             startService(intent)

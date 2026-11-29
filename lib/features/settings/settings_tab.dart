@@ -1,5 +1,5 @@
 import 'dart:async' show unawaited;
-import 'dart:io' show Platform;
+import 'dart:io' show InternetAddressType, NetworkInterface, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +10,7 @@ import '../../app/widgets/morphe.dart';
 import '../../app/widgets/qr_code_view.dart';
 import '../../core/app_controller.dart';
 import '../../core/models/app_rules.dart';
+import '../../core/services/core_bridge.dart';
 import '../../features/apps/apps_screen.dart';
 import '../../features/connections/connections_screen.dart';
 import '../../features/diagnostics/diagnostics_screen.dart';
@@ -37,6 +38,38 @@ class SettingsTab extends StatefulWidget {
 class _SettingsTabState extends State<SettingsTab> {
   String _version = '';
   _SettingsSubPage _page = _SettingsSubPage.network;
+  List<String> _lanAddresses = const [];
+
+  Future<void> _refreshLanIps() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLinkLocal: false,
+      );
+      final found = <String>[];
+      for (final iface in interfaces) {
+        final name = iface.name.toLowerCase();
+        if (name.contains('tun') ||
+            name.contains('ppp') ||
+            name.contains('wg') ||
+            name == 'lo') {
+          continue;
+        }
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (ip.startsWith('127.') ||
+              ip.startsWith('10.10.0.') ||
+              ip.startsWith('172.19.0.')) {
+            continue;
+          }
+          if (!found.contains(ip)) found.add(ip);
+        }
+      }
+      if (mounted) {
+        setState(() => _lanAddresses = found);
+      }
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -44,6 +77,9 @@ class _SettingsTabState extends State<SettingsTab> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final controller = AppScope.read(context);
       unawaited(controller.refreshWifiInfo());
+      if (controller.settings.allowLan) {
+        unawaited(_refreshLanIps());
+      }
       final version = await controller.coreVersion();
       if (mounted) setState(() => _version = version);
     });
@@ -268,8 +304,81 @@ class _SettingsTabState extends State<SettingsTab> {
                           title: 'Раздавать прокси в LAN (0.0.0.0:2080)',
                           subtitle: 'Доступ для устройств в домашней сети',
                           value: settings.allowLan,
-                          onChanged: controller.setAllowLan,
+                          onChanged: (value) async {
+                            await controller.setAllowLan(value);
+                            if (value) await _refreshLanIps();
+                          },
                         ),
+                        if (settings.allowLan)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: Space.sm),
+                            child: Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: tokens.accentSoft.withValues(alpha: 0.45),
+                                borderRadius: BorderRadius.circular(Radii.control),
+                                border: Border.all(color: tokens.line),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          _lanAddresses.isEmpty
+                                              ? 'IP не определён — проверьте Wi-Fi или точку доступа'
+                                              : 'Адрес прокси: ${_lanAddresses.map((ip) => '$ip:2080').join(' · ')}',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: tokens.ink,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      IconButton(
+                                        tooltip: 'Обновить IP',
+                                        visualDensity: VisualDensity.compact,
+                                        icon: const Icon(Icons.refresh_rounded, size: 17),
+                                        onPressed: _refreshLanIps,
+                                      ),
+                                      if (_lanAddresses.isNotEmpty)
+                                        IconButton(
+                                          tooltip: 'Скопировать IP',
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.copy_rounded, size: 16),
+                                          onPressed: () {
+                                            Clipboard.setData(
+                                              ClipboardData(text: _lanAddresses.first),
+                                            );
+                                            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  'Скопировано: ${_lanAddresses.first} (порт 2080)',
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'HTTP / SOCKS5 без пароля. На клиенте укажите этот IP и порт 2080 (при раздаче точки доступа — IP из строки «Маршрутизатор» в настройках Wi-Fi клиента).',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      height: 1.35,
+                                      color: tokens.muted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         const Hairline(),
                         SwitchRow(
                           title: 'Автозапуск при старте системы',
@@ -277,6 +386,45 @@ class _SettingsTabState extends State<SettingsTab> {
                           value: settings.autoStart,
                           onChanged: controller.setAutoStart,
                         ),
+                        if (Platform.isAndroid) ...[
+                          const Hairline(),
+                          FocusableTap(
+                            onTap: () => CoreBridge.instance.openNotificationSettings(),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Уведомление туннеля',
+                                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          'Можно смахнуть в шторке — появится при смене сервера; нажмите для системных настроек',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: tokens.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 18,
+                                    color: tokens.muted,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                         const Hairline(),
                         SwitchRow(
                           title: 'Автообновление подписок',

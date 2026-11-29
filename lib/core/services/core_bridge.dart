@@ -374,6 +374,15 @@ class CoreBridge {
     }
   }
 
+  /// Открывает системные настройки канала уведомлений туннеля на Android.
+  Future<void> openNotificationSettings() async {
+    try {
+      await _channel.invokeMethod<bool>('openNotificationSettings');
+    } on PlatformException {
+      // Игнорируем ошибку
+    }
+  }
+
   /// Просит фоновый VPN-сервис немедленно перепроверить условие «Домашний интернет».
   Future<void> recheckHomeWifi() async {
     try {

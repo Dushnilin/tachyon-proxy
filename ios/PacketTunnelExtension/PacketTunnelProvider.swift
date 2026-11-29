@@ -217,39 +217,49 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var ipv6Address: String?
         var ipv6Prefix: Int?
         var mtu = defaultMtu
+        var allowLan = false
 
         if let data = configJson.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let inbounds = root["inbounds"] as? [[String: Any]] {
-            for inbound in inbounds where (inbound["type"] as? String) == "tun" {
-                if let m = inbound["mtu"] as? Int, m >= 1280 {
-                    mtu = m
+            for inbound in inbounds {
+                let ty = (inbound["type"] as? String) ?? ""
+                if ty == "mixed" || ty == "http" || ty == "socks" {
+                    let listen = (inbound["listen"] as? String) ?? ""
+                    if listen == "0.0.0.0" || listen == "::" {
+                        allowLan = true
+                    }
+                    continue
                 }
-                if let addrs = inbound["address"] as? [String] {
-                    for cidr in addrs {
-                        let parts = cidr.split(separator: "/")
-                        if cidr.contains(":") {
-                            if parts.count == 2, let prefix = Int(parts[1]), ipv6Address == nil {
-                                ipv6Address = String(parts[0])
-                                ipv6Prefix = prefix
-                            }
-                        } else if parts.count >= 1, tunnelAddress == "172.19.0.1" {
-                            tunnelAddress = String(parts[0])
-                            if parts.count == 2, let prefix = Int(parts[1]) {
-                                subnetMask = Self.ipv4PrefixToMask(prefix)
+                if ty == "tun" {
+                    if let m = inbound["mtu"] as? Int, m >= 1280 {
+                        mtu = m
+                    }
+                    if let addrs = inbound["address"] as? [String] {
+                        for cidr in addrs {
+                            let parts = cidr.split(separator: "/")
+                            if cidr.contains(":") {
+                                if parts.count == 2, let prefix = Int(parts[1]), ipv6Address == nil {
+                                    ipv6Address = String(parts[0])
+                                    ipv6Prefix = prefix
+                                }
+                            } else if parts.count >= 1, tunnelAddress == "172.19.0.1" {
+                                tunnelAddress = String(parts[0])
+                                if parts.count == 2, let prefix = Int(parts[1]) {
+                                    subnetMask = Self.ipv4PrefixToMask(prefix)
+                                }
                             }
                         }
-                    }
-                } else if let addrStr = inbound["inet4_address"] as? String {
-                    let parts = addrStr.split(separator: "/")
-                    if let ip = parts.first {
-                        tunnelAddress = String(ip)
-                    }
-                    if parts.count == 2, let prefix = Int(parts[1]) {
-                        subnetMask = Self.ipv4PrefixToMask(prefix)
+                    } else if let addrStr = inbound["inet4_address"] as? String {
+                        let parts = addrStr.split(separator: "/")
+                        if let ip = parts.first {
+                            tunnelAddress = String(ip)
+                        }
+                        if parts.count == 2, let prefix = Int(parts[1]) {
+                            subnetMask = Self.ipv4PrefixToMask(prefix)
+                        }
                     }
                 }
-                break
             }
         }
 
@@ -259,11 +269,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let ipv4 = NEIPv4Settings(addresses: [tunnelAddress], subnetMasks: [subnetMask])
         ipv4.includedRoutes = [NEIPv4Route.default()]
+        if allowLan {
+            ipv4.excludedRoutes = [
+                NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+                NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+                NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.254.0.0"),
+                NEIPv4Route(destinationAddress: "172.18.0.0", subnetMask: "255.255.0.0"),
+                NEIPv4Route(destinationAddress: "172.20.0.0", subnetMask: "255.252.0.0"),
+                NEIPv4Route(destinationAddress: "172.24.0.0", subnetMask: "255.248.0.0"),
+                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+            ]
+        }
         settings.ipv4Settings = ipv4
 
         if let ip6 = ipv6Address, let prefix6 = ipv6Prefix {
             let ipv6 = NEIPv6Settings(addresses: [ip6], networkPrefixLengths: [NSNumber(value: prefix6)])
             ipv6.includedRoutes = [NEIPv6Route.default()]
+            if allowLan {
+                ipv6.excludedRoutes = [
+                    NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
+                    NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
+                ]
+            }
             settings.ipv6Settings = ipv6
         }
 

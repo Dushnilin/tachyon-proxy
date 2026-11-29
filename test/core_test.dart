@@ -3134,6 +3134,34 @@ tun-mtu 1480
       expect(tls['server_name'], 'cdn.example.com');
       expect((tls['utls'] as Map)['fingerprint'], 'chrome');
     });
+
+    test('RuntimeConfig выставляет listen 0.0.0.0 на lan-in:2080 при allowLan и 127.0.0.1 без него', () {
+      final offCfg = RuntimeConfig(
+        profile: _vlessProfile(),
+        routingMode: RoutingMode.rules,
+        dns: const DnsSettings(),
+        ruleSets: const [],
+        allowLan: false,
+      ).toJson();
+      final offMixed = (offCfg['inbounds'] as List)
+          .cast<Map<String, dynamic>>()
+          .firstWhere((i) => i['tag'] == 'lan-in');
+      expect(offMixed['listen'], '127.0.0.1');
+      expect(offMixed['listen_port'], 2080);
+
+      final onCfg = RuntimeConfig(
+        profile: _vlessProfile(),
+        routingMode: RoutingMode.rules,
+        dns: const DnsSettings(),
+        ruleSets: const [],
+        allowLan: true,
+      ).toJson();
+      final onMixed = (onCfg['inbounds'] as List)
+          .cast<Map<String, dynamic>>()
+          .firstWhere((i) => i['tag'] == 'lan-in');
+      expect(onMixed['listen'], '0.0.0.0');
+      expect(onMixed['listen_port'], 2080);
+    });
   });
 }
 

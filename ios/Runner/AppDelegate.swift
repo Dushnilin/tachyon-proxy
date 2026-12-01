@@ -932,8 +932,9 @@ private final class TachyonQrScannerViewController: UIViewController, AVCaptureM
         guard !finished else { return }
         finished = true
         if captureSession.isRunning {
-        DispatchQueue.global(qos: .userInitiated).async { [ captureSession ] in
-            captureSession.stopRunning()
+            DispatchQueue.global(qos: .userInitiated).async { [ captureSession ] in
+                captureSession.stopRunning()
+            }
         }
         dismiss(animated: true) { [onComplete] in
             onComplete(value)

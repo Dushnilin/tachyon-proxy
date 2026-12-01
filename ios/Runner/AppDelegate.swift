@@ -5,6 +5,9 @@ import Network
 import NetworkExtension
 import PhotosUI
 import UIKit
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, FlutterStreamHandler {
@@ -20,6 +23,8 @@ import UIKit
     private var currentProxyOnly: Bool = false
     private var lastTunnelError: String = ""
     private var pendingLaunchLink: String?
+    private var homeWifiModeEnabled: Bool = false
+    private var trustedWifiSsidsList: [String] = []
 
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "app.tachyon.proxy.netmonitor")
@@ -154,8 +159,17 @@ import UIKit
             }
 
         case "fetchSubscription":
-            // В iOS используем Dart-каскад загрузки подписок
-            result(nil)
+            let urlStr = (args?["url"] as? String) ?? ""
+            let customUa = (args?["customUa"] as? String) ?? ""
+            let sendHwid = (args?["sendHwid"] as? Bool) ?? true
+            let customHwid = (args?["customHwid"] as? String) ?? ""
+            performIosSubscriptionFetch(
+                urlStr: urlStr,
+                customUa: customUa,
+                sendHwid: sendHwid,
+                customHwid: customHwid,
+                result: result
+            )
 
         case "parseSubscription":
             // В iOS используем встроенный универсальный парсер подписок
@@ -218,8 +232,22 @@ import UIKit
                 ])
             }
 
-        case "requestWifiPermission", "openLocationSettings", "recheckHomeWifi", "forceResumeFromWifi":
+        case "requestWifiPermission", "openLocationSettings", "forceResumeFromWifi":
             result(true)
+
+        case "recheckHomeWifi":
+            if let mode = args?["homeWifiMode"] as? Bool {
+                homeWifiModeEnabled = mode
+            }
+            if let ssids = args?["trustedWifiSsids"] as? [String] {
+                trustedWifiSsidsList = ssids
+            }
+            syncOnDemandRulesWithManager {
+                result(true)
+            }
+
+        case "pickConfigFile":
+            presentConfigFilePicker(result: result)
 
         case "consumeLaunchLink":
             let link = pendingLaunchLink
@@ -408,6 +436,7 @@ import UIKit
             manager.protocolConfiguration = proto
             manager.localizedDescription = serverName.isEmpty ? "Tachyon Proxy" : "Tachyon · \(serverName)"
             manager.isEnabled = true
+            applyOnDemandRules(to: manager)
 
             manager.saveToPreferences { saveError in
                 if let saveError = saveError {
@@ -903,12 +932,241 @@ private final class TachyonQrScannerViewController: UIViewController, AVCaptureM
         guard !finished else { return }
         finished = true
         if captureSession.isRunning {
-            DispatchQueue.global(qos: .userInitiated).async { [ captureSession ] in
-                captureSession.stopRunning()
-            }
+        DispatchQueue.global(qos: .userInitiated).async { [ captureSession ] in
+            captureSession.stopRunning()
         }
         dismiss(animated: true) { [onComplete] in
             onComplete(value)
         }
+    }
+}
+
+// MARK: - On-Demand Wi-Fi & Document Picker Support
+
+extension AppDelegate {
+    fileprivate func applyOnDemandRules(to manager: NETunnelProviderManager) {
+        let cleaned = trustedWifiSsidsList
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if homeWifiModeEnabled && !cleaned.isEmpty {
+            let disconnectRule = NEOnDemandRuleDisconnect()
+            disconnectRule.interfaceTypeMatch = .wiFi
+            disconnectRule.ssidMatch = cleaned
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            manager.onDemandRules = [disconnectRule, connectRule]
+            manager.isOnDemandEnabled = true
+        } else {
+            manager.onDemandRules = []
+            manager.isOnDemandEnabled = false
+        }
+    }
+
+    fileprivate func syncOnDemandRulesWithManager(completion: @escaping () -> Void) {
+        getOrCreateVpnManager { [weak self] manager, _ in
+            guard let self = self, let manager = manager else {
+                completion()
+                return
+            }
+            self.applyOnDemandRules(to: manager)
+            manager.saveToPreferences { _ in
+                completion()
+            }
+        }
+    }
+
+    fileprivate func presentConfigFilePicker(result: @escaping FlutterResult) {
+        guard let rootVC = activeRootViewController else {
+            result(nil)
+            return
+        }
+        let picker: UIDocumentPickerViewController
+        if #available(iOS 14.0, *) {
+            #if canImport(UniformTypeIdentifiers)
+            var types: [UTType] = [.plainText, .json, .data, .item]
+            if let confType = UTType(filenameExtension: "conf") {
+                types.insert(confType, at: 0)
+            }
+            if let fptnType = UTType(filenameExtension: "fptn") {
+                types.insert(fptnType, at: 0)
+            }
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+            #else
+            picker = UIDocumentPickerViewController(documentTypes: ["public.text", "public.json", "public.data", "public.item"], in: .import)
+            #endif
+        } else {
+            picker = UIDocumentPickerViewController(documentTypes: ["public.text", "public.json", "public.data", "public.item"], in: .import)
+        }
+        picker.allowsMultipleSelection = false
+        let delegate = TachyonConfigDocumentPickerDelegate { payload in
+            result(payload)
+        }
+        objc_setAssociatedObject(picker, &TachyonConfigDocumentPickerDelegate.assocKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        picker.delegate = delegate
+        rootVC.present(picker, animated: true)
+    }
+}
+
+private final class TachyonConfigDocumentPickerDelegate: NSObject, UIDocumentPickerDelegate {
+    static var assocKey: UInt8 = 0
+    private let onComplete: ([String: String]?) -> Void
+    private var completed = false
+
+    init(onComplete: @escaping ([String: String]?) -> Void) {
+        self.onComplete = onComplete
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard !completed else { return }
+        completed = true
+        guard let url = urls.first else {
+            onComplete(nil)
+            return
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        guard let data = try? Data(contentsOf: url),
+              let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+            onComplete(nil)
+            return
+        }
+        onComplete([
+            "name": url.lastPathComponent,
+            "content": content,
+        ])
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard !completed else { return }
+        completed = true
+        onComplete(nil)
+    }
+}
+
+private final class SubscriptionRedirectSanitizer: NSObject, URLSessionTaskDelegate {
+    private let initialHost: String?
+
+    init(initialHost: String?) {
+        self.initialHost = initialHost?.lowercased()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var next = request
+        if let initHost = initialHost,
+           let nextHost = next.url?.host?.lowercased(),
+           nextHost != initHost {
+            next.setValue(nil, forHTTPHeaderField: "X-HWID")
+            next.setValue(nil, forHTTPHeaderField: "HWID")
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(next)
+    }
+}
+
+private func performIosSubscriptionFetch(
+    urlStr: String,
+    customUa: String,
+    sendHwid: Bool,
+    customHwid: String,
+    result: @escaping FlutterResult
+) {
+    let trimmed = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed) else {
+        result("{\"ok\":false,\"error\":\"Некорректный URL подписки\"}")
+        return
+    }
+    let userAgents: [String] = {
+        var list: [String] = []
+        let c = customUa.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty { list.append(c) }
+        list.append(contentsOf: [
+            "Tachyon/0.1.9 (iOS; compatible; sing-box 1.14.3; HiddifyNext)",
+            "Happ/4.6.2",
+            "v2rayNG/1.9.34",
+            "ClashMetaForAndroid/2.11.2.Meta",
+        ])
+        return list
+    }()
+
+    DispatchQueue.global(qos: .userInitiated).async {
+        let delegate = SubscriptionRedirectSanitizer(initialHost: url.host)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var lastError = "Сбой загрузки подписки"
+        for ua in userAgents {
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            req.httpMethod = "GET"
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+            req.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+            if sendHwid && !customHwid.isEmpty {
+                req.setValue(customHwid, forHTTPHeaderField: "X-HWID")
+                req.setValue(customHwid, forHTTPHeaderField: "HWID")
+            }
+
+            let sem = DispatchSemaphore(value: 0)
+            var outData: Data?
+            var outResp: HTTPURLResponse?
+            var outErr: Error?
+            session.dataTask(with: req) { d, r, e in
+                outData = d
+                outResp = r as? HTTPURLResponse
+                outErr = e
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 20)
+
+            if let err = outErr {
+                lastError = err.localizedDescription
+                continue
+            }
+            guard let httpResp = outResp else {
+                lastError = "Пустой HTTP-ответ"
+                continue
+            }
+            guard (200...299).contains(httpResp.statusCode),
+                  let data = outData,
+                  let body = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                  !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                lastError = "HTTP \(httpResp.statusCode)"
+                continue
+            }
+            var payload: [String: Any] = ["ok": true, "body": body]
+            if let hdrUserInfo = httpResp.value(forHTTPHeaderField: "Subscription-Userinfo") {
+                var ui: [String: Any] = [:]
+                for part in hdrUserInfo.split(separator: ";") {
+                    let kv = part.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 {
+                        let k = kv[0].trimmingCharacters(in: .whitespaces).lowercased()
+                        if let v = Int64(kv[1].trimmingCharacters(in: .whitespaces)) {
+                            ui[k] = v
+                        }
+                    }
+                }
+                if !ui.isEmpty { payload["user_info"] = ui }
+            }
+            if let encoded = try? JSONSerialization.data(withJSONObject: payload),
+               let jsonStr = String(data: encoded, encoding: .utf8) {
+                DispatchQueue.main.async { result(jsonStr) }
+                return
+            }
+        }
+
+        let errPayload: [String: Any] = ["ok": false, "error": lastError]
+        let errJson = (try? JSONSerialization.data(withJSONObject: errPayload))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false,\"error\":\"fetch failed\"}"
+        DispatchQueue.main.async { result(errJson) }
     }
 }

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
+import '../../core/services/privacy_mask.dart';
 
 /// Экран журнала: живое автообновление (Live-tail), поиск, фильтр по уровням, очистка и шеринг.
 class LogsScreen extends StatefulWidget {
@@ -182,7 +183,10 @@ class _LogsScreenState extends State<LogsScreen> {
                         ),
                         itemCount: filtered.length,
                         itemBuilder: (context, index) {
-                          final line = filtered[index];
+                          final rawLine = filtered[index];
+                          final line = controller.privacyMode
+                              ? PrivacyMask.redactLogLine(rawLine)
+                              : rawLine;
                           return FocusableTap(
                             borderRadius: BorderRadius.circular(4),
                             onTap: () {

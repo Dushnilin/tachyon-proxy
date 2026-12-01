@@ -384,9 +384,15 @@ class CoreBridge {
   }
 
   /// Просит фоновый VPN-сервис немедленно перепроверить условие «Домашний интернет».
-  Future<void> recheckHomeWifi() async {
+  Future<void> recheckHomeWifi({
+    bool? homeWifiMode,
+    List<String>? trustedWifiSsids,
+  }) async {
     try {
-      await _channel.invokeMethod<bool>('recheckHomeWifi');
+      await _channel.invokeMethod<bool>('recheckHomeWifi', <String, dynamic>{
+        if (homeWifiMode != null) 'homeWifiMode': homeWifiMode,
+        if (trustedWifiSsids != null) 'trustedWifiSsids': trustedWifiSsids,
+      });
     } on PlatformException {
       // Игнорируем ошибку
     }

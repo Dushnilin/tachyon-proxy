@@ -1,0 +1,272 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tachyon_proxy/core/app_controller.dart';
+import 'package:tachyon_proxy/core/l10n/app_locale.dart';
+import 'package:tachyon_proxy/core/models/runtime_config.dart';
+import 'package:tachyon_proxy/core/services/link_parser.dart';
+import 'package:tachyon_proxy/core/services/privacy_mask.dart';
+import 'package:tachyon_proxy/core/services/settings_store.dart';
+import 'package:tachyon_proxy/core/services/support_bundle.dart';
+import 'package:tachyon_proxy/core/services/transfer_ticket.dart';
+
+Profile _sampleProfile() => const Profile(
+      id: 'p1',
+      name: 'Node 1',
+      type: 'vless',
+      server: 'vpn.example.org',
+      port: 443,
+      uuid: '12345678-1234-1234-1234-1234567890ab',
+    );
+
+void main() {
+  group('AppController.compareSemver', () {
+    test('handles prerelease precedence alpha < beta < rc < stable', () {
+      expect(AppController.compareSemver('0.2.0-alpha.1', '0.2.0-beta.1'), lessThan(0));
+      expect(AppController.compareSemver('0.2.0-beta.1', '0.2.0-rc.1'), lessThan(0));
+      expect(AppController.compareSemver('0.2.0-rc.1', '0.2.0'), lessThan(0));
+      expect(AppController.compareSemver('v0.1.8', '0.1.9-beta.1'), lessThan(0));
+      expect(AppController.compareSemver('v0.1.9-beta.2', '0.1.9-beta.1'), greaterThan(0));
+      expect(AppController.compareSemver('v0.2.0', '0.2.0'), 0);
+    });
+  });
+
+  group('PrivacyMask', () {
+    test('masks user servers, IPs, URLs, SSIDs and secrets', () {
+      expect(PrivacyMask.maskIp('203.0.113.42'), '203.***.***.42');
+      expect(PrivacyMask.maskServer('secret-node.myvpn.com:443'), startsWith('se***'));
+      expect(PrivacyMask.maskSsid('MyHomeRouter5G'), 'My***5G');
+      expect(
+        PrivacyMask.maskUrl('vless://12345678-aaaa@node.example.com:443?sni=a'),
+        startsWith('vless://***@no***'),
+      );
+
+      final redactedLog = PrivacyMask.redactLogLine(
+        'CONNECT 198.51.100.7:443 token=supersecret123 vless://abc@my.host:443',
+      );
+      expect(redactedLog, isNot(contains('198.51.100.7')));
+      expect(redactedLog, isNot(contains('supersecret123')));
+      expect(redactedLog, isNot(contains('my.host')));
+    });
+
+    test('never masks public test hosts and URLs', () {
+      for (final target in const [
+        'https://gstatic.com/generate_204',
+        'https://cp.cloudflare.com/generate_204',
+        'https://www.youtube.com/generate_204',
+        '1.1.1.1',
+        '8.8.8.8',
+        '77.88.8.8',
+        '9.9.9.9',
+        '94.140.14.14',
+        'ya.ru',
+      ]) {
+        expect(PrivacyMask.isPublicTestTarget(target), isTrue, reason: target);
+        expect(PrivacyMask.maskUrl(target), target, reason: target);
+      }
+      final logLine = PrivacyMask.redactLogLine('DNS probe 1.1.1.1 and 8.8.8.8 ok');
+      expect(logLine, contains('1.1.1.1'));
+      expect(logLine, contains('8.8.8.8'));
+    });
+  });
+
+  group('AppLocale', () {
+    tearDown(() => AppLocale.setLocale('ru'));
+
+    test('switches locale and notifies listeners', () {
+      var notifications = 0;
+      void listener() => notifications++;
+      AppLocale.localeNotifier.addListener(listener);
+      addTearDown(() => AppLocale.localeNotifier.removeListener(listener));
+
+      AppLocale.setLocale('en');
+      expect(AppLocale.current, 'en');
+      expect(AppLocale.tr('Привет', 'Hello'), 'Hello');
+      expect(notifications, 1);
+
+      AppLocale.setLocale('ru');
+      expect(AppLocale.current, 'ru');
+      expect(AppLocale.tr('Привет', 'Hello'), 'Привет');
+      expect(notifications, 2);
+    });
+  });
+
+  group('RuntimeConfig ecosystem parity', () {
+    test('always enables clash_api and supports suppressFakeIp + adBlockEnabled', () {
+      final base = RuntimeConfig(
+        profile: _sampleProfile(),
+        routingMode: RoutingMode.rules,
+        ruleSets: const [],
+        dns: const DnsSettings(fakeIp: true),
+      );
+
+      final normalJson = base.toJson();
+      final exp = normalJson['experimental'] as Map<String, dynamic>;
+      expect(
+        (exp['clash_api'] as Map<String, dynamic>)['external_controller'],
+        '127.0.0.1:19090',
+      );
+      expect((exp['cache_file'] as Map<String, dynamic>)['store_fakeip'], isTrue);
+
+      final suppressedJson = base.toJson(suppressFakeIp: true, adBlockEnabled: true);
+      final suppressedExp = suppressedJson['experimental'] as Map<String, dynamic>;
+      final cacheFile = suppressedExp['cache_file'] as Map<String, dynamic>;
+      expect(cacheFile.containsKey('store_fakeip'), isFalse);
+      final dnsServers = (suppressedJson['dns'] as Map<String, dynamic>)['servers'] as List;
+      expect(dnsServers.any((s) => (s as Map)['tag'] == 'dns-fakeip'), isFalse);
+
+      final rules = (suppressedJson['route'] as Map<String, dynamic>)['rules'] as List;
+      expect(rules.any((r) => (r as Map)['action'] == 'reject'), isTrue);
+    });
+
+    test('BuiltInService.catalog contains expanded presets', () {
+      final ids = BuiltInService.catalog.map((s) => s.id).toSet();
+      expect(
+        ids,
+        containsAll(const [
+          'twitch',
+          'tiktok',
+          'twitter',
+          'reddit',
+          'streaming_west',
+          'games_all',
+          'github',
+          'claude',
+          'whatsapp',
+        ]),
+      );
+    });
+  });
+
+  group('AppSettings & SupportBundleBuilder', () {
+    test('serializes new AppSettings fields cleanly', () {
+      const settings = AppSettings(
+        updateChannel: 'beta',
+        privacyMode: true,
+        language: 'en',
+        adBlockEnabled: true,
+        autoSuppressUpstreamFakeIp: false,
+      );
+      final roundTrip = AppSettings.fromJson(settings.toJson());
+      expect(roundTrip.updateChannel, 'beta');
+      expect(roundTrip.privacyMode, isTrue);
+      expect(roundTrip.language, 'en');
+      expect(roundTrip.adBlockEnabled, isTrue);
+      expect(roundTrip.autoSuppressUpstreamFakeIp, isFalse);
+    });
+
+    test('SupportBundleBuilder redacts secrets and server addresses', () {
+      final raw = SupportBundleBuilder.buildJson(
+        appVersion: '0.1.8',
+        coreVersion: '0.3.9',
+        abi: 'arm64-v8a',
+        settingsJson: {
+          'profiles': [
+            {
+              'server': 'my-private-server.example.com',
+              'uuid': '12345678-90ab-cdef-1234-567890abcdef',
+              'password': 'very-secret-password',
+            },
+          ],
+          'trustedWifiSsids': ['HomePrivateWifi'],
+        },
+        logs: const [
+          '2026-01-01 CONNECT 203.0.113.55:443 token=abcdef987654',
+          '2026-01-01 DNS probe 1.1.1.1 ok',
+        ],
+      );
+      final parsed = jsonDecode(raw) as Map<String, dynamic>;
+      expect(parsed['redacted'], isTrue);
+      expect(raw, isNot(contains('my-private-server.example.com')));
+      expect(raw, isNot(contains('very-secret-password')));
+      expect(raw, isNot(contains('HomePrivateWifi')));
+      expect(raw, isNot(contains('203.0.113.55')));
+      expect(raw, isNot(contains('abcdef987654')));
+      expect(raw, contains('1.1.1.1'));
+    });
+
+    test('LinkParser parses parity schemes, wrappers, Xray ss, endpoints, and multi-vpn containers', () {
+      const parser = LinkParser();
+
+      expect(parser.parse('trojan-go://pw@1.2.3.4:443#TG')?.type, 'trojan');
+      expect(parser.parse('hy://1.2.3.4:443?auth=pw#HY1')?.type, 'hysteria');
+      expect(parser.parse('tuic5://11111111-1111-1111-1111-111111111111:pw@1.2.3.4:443#T5')?.type, 'tuic');
+      expect(parser.parse('stls://pw@1.2.3.4:443?sni=example.com#STLS')?.type, 'shadowtls');
+      expect(parser.parse('socks4a://1.2.3.4:1080#S4A')?.type, 'socks');
+      expect(parser.parse('openvpn://u:p@1.2.3.4:1194?proto=tcp#OVPN')?.type, 'openvpn-client');
+      expect(parser.parse('ovpn://u:p@1.2.3.4:1194#OVPN2')?.type, 'openvpn-client');
+      expect(parser.parse('https://user:pass@1.2.3.4:8443/tunnel?type=ws#HTTPSP')?.type, 'http');
+
+      const wgIni = '[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 198.51.100.42:51820\nAllowedIPs = 0.0.0.0/0\n';
+      final phobosUri = 'phobos://v1.${base64UrlEncode(utf8.encode(wgIni))}#MyPhobos';
+      final phobos = parser.parse(phobosUri);
+      expect(phobos?.type, 'wireguard');
+      expect(phobos?.name, 'MyPhobos');
+
+      const vless = 'vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#Wrap1';
+      expect(parser.parse('happ://add/$vless')?.server, '1.2.3.4');
+      expect(parser.parse('v2raytun://import/${Uri.encodeComponent(vless)}')?.server, '1.2.3.4');
+      expect(parser.parseMany('sub://${base64UrlEncode(utf8.encode(vless))}\nclash://add?url=${Uri.encodeComponent(vless)}').length, 2);
+
+      final xraySs = jsonEncode({
+        'outbounds': [
+          {
+            'protocol': 'ss',
+            'tag': 'XraySS',
+            'settings': {
+              'servers': [
+                {
+                  'address': '198.51.100.10',
+                  'port': 8388,
+                  'method': 'aes-256-gcm',
+                  'password': 'secret',
+                }
+              ]
+            }
+          }
+        ],
+        'endpoints': [
+          {
+            'type': 'wireguard',
+            'tag': 'WgEp',
+            'address': ['10.8.0.2/32'],
+            'private_key': 'priv',
+            'peers': [
+              {'address': '198.51.100.20', 'port': 51820, 'public_key': 'pub'}
+            ]
+          }
+        ]
+      });
+      final jsonProfiles = parser.parseMany(xraySs);
+      expect(jsonProfiles.any((p) => p.type == 'shadowsocks' && p.server == '198.51.100.10'), isTrue);
+      expect(jsonProfiles.any((p) => p.type == 'wireguard' && p.server == '198.51.100.20'), isTrue);
+
+      final multiVpnPayload = base64UrlEncode(utf8.encode(
+        'vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#V1\nvless://22222222-2222-2222-2222-222222222222@5.6.7.8:443#V2',
+      ));
+      expect(parser.parseMany('vpn://$multiVpnPayload').length, 2);
+    });
+
+    test('ClientTransferTicket encodes and decodes tachyon://ticket roundtrip', () {
+      const ticket = ClientTransferTicket(
+        source: 'mobile',
+        name: 'Pixel',
+        subscriptions: [TransferTicketSubscription(name: 'Main', url: 'https://example.org/sub', intervalMin: 360)],
+        nodes: ['vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#N1'],
+        trsLists: ['youtube', 'discord'],
+        customDomains: ['example.net'],
+        bypassDomains: ['example.ru'],
+        dns: TransferTicketDns(upstream: 'https://1.1.1.1/dns-query', fakeip: true),
+        routerLan: TransferTicketRouterLan(ip: '192.168.1.1', port: 1680),
+      );
+      final uri = ticket.encode();
+      expect(uri.startsWith('tachyon://ticket/'), isTrue);
+      final decoded = ClientTransferTicket.decode(uri);
+      expect(decoded.source, 'mobile');
+      expect(decoded.subscriptions.single.url, 'https://example.org/sub');
+      expect(decoded.nodes.single, 'vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#N1');
+      expect(decoded.trsLists, ['youtube', 'discord']);
+      expect(decoded.dns.fakeip, isTrue);
+    });
+  });
+}

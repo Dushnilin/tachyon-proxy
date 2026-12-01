@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import 'l10n/app_locale.dart';
 import 'models/app_rules.dart';
 import 'models/runtime_config.dart';
 import 'models/tunnel_state.dart';
@@ -16,6 +17,9 @@ import 'services/dns_benchmark.dart';
 import 'services/link_parser.dart';
 import 'services/lists_repository.dart';
 import 'services/settings_store.dart';
+import 'services/support_bundle.dart';
+import 'services/transfer_ticket.dart';
+import 'services/warp_provisioner.dart';
 
 /// Состояние приложения.
 ///
@@ -147,6 +151,7 @@ class AppController extends ChangeNotifier {
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
   static const String appVersion = '0.1.8';
   static const String minRequiredCoreVersion = '0.3.9';
+  static const int maxCompatibleCoreMajor = 0;
   bool _checkingUpdates = false;
   bool _updatingEngine = false;
   bool _updatingApp = false;
@@ -157,13 +162,22 @@ class AppController extends ChangeNotifier {
   String _latestCoreVersion = '';
   String _latestAppVersion = '';
   String _latestCoreSoUrl = '';
+  String _latestAppDownloadTag = '';
   String _latestCoreSha256 = '';
   String _latestApkSha256 = '';
   String _latestIpaSha256 = '';
+  String _latestCoreMinAppVersion = '';
+  bool _upstreamFakeIpDetected = false;
 
   AppSettings get settings => _settings;
   TunnelState get tunnel => _tunnel;
   bool get loading => _loading;
+  bool get privacyMode => _settings.privacyMode;
+  String get updateChannel => _settings.updateChannel;
+  String get language => _settings.language;
+  bool get adBlockEnabled => _settings.adBlockEnabled;
+  bool get autoSuppressUpstreamFakeIp => _settings.autoSuppressUpstreamFakeIp;
+  bool get upstreamFakeIpDetected => _upstreamFakeIpDetected;
   bool _loadingSubscription = false;
   bool get loadingSubscription => _loadingSubscription;
   List<DnsResult> get dnsResults => _dnsResults;
@@ -300,6 +314,7 @@ class AppController extends ChangeNotifier {
   /// Загружает настройки и подписывается на события ядра.
   Future<void> bootstrap() async {
     _settings = await store.load();
+    AppLocale.setLocale(_settings.language);
     themeModeNotifier.value = _settings.themeMode;
 
     final native = await bridge.status();
@@ -545,6 +560,12 @@ class AppController extends ChangeNotifier {
     for (final set in _settings.ruleSets) {
       if (set.enabled) {
         requiredIds.add(set.id);
+      }
+    }
+    if (_settings.adBlockEnabled) {
+      requiredIds.add('ads_hagezi_pro');
+      if (Platform.isAndroid) {
+        requiredIds.add('android_ads_block');
       }
     }
     var downloadedAny = false;
@@ -801,7 +822,10 @@ class AppController extends ChangeNotifier {
         : (selectedProfile?.name ?? (config.profile.name.isNotEmpty ? config.profile.name : ''));
 
     final error = await bridge.start(
-      config.encode(),
+      config.encode(
+        suppressFakeIp: _upstreamFakeIpDetected,
+        adBlockEnabled: _settings.adBlockEnabled,
+      ),
       allowedApps: _allowedApps,
       disallowedApps: _disallowedApps,
       serverName: currentServer,
@@ -895,6 +919,12 @@ class AppController extends ChangeNotifier {
         );
         return wgProfiles.length;
       }
+    }
+
+    if (payload.toLowerCase().startsWith('tachyon://ticket/') ||
+        payload.toLowerCase().startsWith('tachyon://ticket?')) {
+      final count = await importTransferTicket(payload);
+      return count;
     }
 
     // Распаковка клиентских deep-link обёрток (v2raytun://, happ://, v2rayng://, clash://, sing-box://, hiddify://, sub://, tachyon://)
@@ -1214,6 +1244,9 @@ class AppController extends ChangeNotifier {
   String? _unwrapSubscriptionDeepLink(String raw) {
     final trimmed = raw.trim();
     final lower = trimmed.toLowerCase();
+    if (lower.startsWith('tachyon://ticket')) {
+      return null;
+    }
     if (lower.startsWith('sub://')) {
       final body = trimmed.substring(6).split('#').first.trim();
       if (body.startsWith('http://') || body.startsWith('https://')) {
@@ -1574,7 +1607,8 @@ class AppController extends ChangeNotifier {
           ? sub.customHwid.trim()
           : globalHwid;
 
-      final userAgents = [
+      final targetLower = sub.url.trim().toLowerCase();
+      final baseUserAgents = [
         'Tachyon/$appVersion (Android; compatible; sing-box 1.14.3; HiddifyNext)',
         'Happ/4.6.2',
         'HiddifyNext/2.5.7 (android) like ClashMeta v2ray',
@@ -1583,6 +1617,17 @@ class AppController extends ChangeNotifier {
         'ClashMetaForAndroid/2.11.2.Meta',
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
       ];
+      final userAgents = {
+        if (targetLower.startsWith('happ://')) ...[
+          'Happ/4.6.2',
+          'Happ',
+        ] else if (targetLower.startsWith('clash://') ||
+            targetLower.startsWith('clashmeta://') ||
+            targetLower.startsWith('flclash://')) ...[
+          'ClashMetaForAndroid/2.11.2.Meta',
+        ],
+        ...baseUserAgents,
+      }.toList(growable: false);
 
       final parser = LinkParser();
       List<Profile> fresh = const [];
@@ -1623,6 +1668,18 @@ class AppController extends ChangeNotifier {
           if (nativeRes!['user_info'] is Map) {
             nativeUserInfo = Map<String, dynamic>.from(nativeRes!['user_info'] as Map);
           }
+        } else if (nativeRes != null &&
+            nativeRes!['ok'] == true &&
+            nativeRes!['body'] is String &&
+            (nativeRes!['body'] as String).trim().isNotEmpty) {
+          final bodyStr = nativeRes!['body'] as String;
+          fetchedBody = bodyStr;
+          try {
+            fresh = await _parseSubTextIsolated(bodyStr, subId);
+          } catch (_) {}
+          if (nativeRes!['user_info'] is Map) {
+            nativeUserInfo = Map<String, dynamic>.from(nativeRes!['user_info'] as Map);
+          }
         } else if (nativeRes?['error'] != null) {
           debugPrint('[tachyon-sub] native fetch error ($subId): ${nativeRes!['error']}');
         }
@@ -1638,24 +1695,38 @@ class AppController extends ChangeNotifier {
         }
         try {
           (List<Profile>, HttpClientResponse, String)? degradedBest;
+          var networkErrors = 0;
+          var hwidSupported = true;
           for (final ua in userAgents) {
             if (fresh.isNotEmpty) break;
             try {
               var currentUrl = targetSubUrl;
+              final initialUri = Uri.tryParse(currentUrl);
               HttpClientResponse? attemptResp;
               for (var redirect = 0; redirect < 6; redirect++) {
                 final uri = Uri.tryParse(currentUrl);
                 if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
                   break;
                 }
+                final sameOrigin =
+                    initialUri != null && initialUri.origin == uri.origin;
                 final request = await client.getUrl(uri);
                 request.headers.set('User-Agent', ua);
                 request.headers.set('Accept', 'application/json, text/plain, */*');
                 request.headers.set('Accept-Encoding', 'gzip, deflate');
-                request.headers.set('X-HWID', hwid);
-                request.headers.set('X-Device-OS', 'Android');
-                request.headers.set('X-Ver-OS', '14');
-                request.headers.set('X-Device-Model', 'Android');
+                if (hwidSupported && sameOrigin && hwid.isNotEmpty) {
+                  request.headers.set('X-HWID', hwid);
+                  request.headers.set('HWID', hwid);
+                  request.headers.set(
+                    'X-Device-OS',
+                    Platform.isIOS ? 'iOS' : 'Android',
+                  );
+                  request.headers.set('X-Ver-OS', Platform.isIOS ? '17' : '14');
+                  request.headers.set(
+                    'X-Device-Model',
+                    Platform.isIOS ? 'iPhone' : 'Android',
+                  );
+                }
                 request.followRedirects = false;
                 attemptResp = await request.close().timeout(
                       Duration(seconds: viaProxy ? 12 : 15),
@@ -1674,7 +1745,11 @@ class AppController extends ChangeNotifier {
 
               if (attemptResp == null) continue;
               lastStatusCode = attemptResp.statusCode;
-              if (attemptResp.statusCode != 200) {
+              final noHwid = attemptResp.headers.value('x-hwid-not-supported')?.trim().toLowerCase();
+              if (noHwid == '1' || noHwid == 'true') {
+                hwidSupported = false;
+              }
+              if (attemptResp.statusCode < 200 || attemptResp.statusCode >= 300) {
                 await attemptResp.drain();
                 continue;
               }
@@ -1682,10 +1757,21 @@ class AppController extends ChangeNotifier {
               var bytes = await attemptResp
                   .fold<List<int>>(<int>[], (acc, chunk) => acc..addAll(chunk))
                   .timeout(Duration(seconds: viaProxy ? 15 : 20));
-              if (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b) {
+              final encoding = (attemptResp.headers.value(HttpHeaders.contentEncodingHeader) ?? '')
+                  .toLowerCase();
+              if ((bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b) ||
+                  encoding.contains('gzip')) {
                 try {
                   bytes = gzip.decode(bytes);
                 } catch (_) {}
+              } else if (encoding.contains('deflate')) {
+                try {
+                  bytes = zlib.decode(bytes);
+                } catch (_) {
+                  try {
+                    bytes = ZLibCodec(raw: true).decode(bytes);
+                  } catch (_) {}
+                }
               }
 
               String body;
@@ -1696,6 +1782,13 @@ class AppController extends ChangeNotifier {
               }
 
               final trimmed = body.trim();
+              final encryptTag = attemptResp.headers.value('encrypt-tag')?.trim() ?? '';
+              if (encryptTag.isNotEmpty ||
+                  trimmed.toLowerCase().startsWith('happ://crypt')) {
+                await tryNativeFetch();
+                if (fresh.isNotEmpty) break;
+              }
+
               if (trimmed.toLowerCase().startsWith('<!doctype html') ||
                   trimmed.toLowerCase().startsWith('<html')) {
                 gotHtml = true;
@@ -1773,10 +1866,13 @@ class AppController extends ChangeNotifier {
               }
 
               var parsed = <Profile>[];
+              var droppedStubs = 0;
               final nativeBodyParsed = await bridge.parseSubscription(body);
               if (nativeBodyParsed != null &&
                   nativeBodyParsed['ok'] == true &&
                   nativeBodyParsed['nodes'] is List) {
+                droppedStubs =
+                    (nativeBodyParsed['dropped_stubs'] as num?)?.toInt() ?? 0;
                 try {
                   parsed = await _parseEngineNodesIsolated(
                     nativeBodyParsed['nodes'] as List,
@@ -1793,8 +1889,10 @@ class AppController extends ChangeNotifier {
                 parsed = await _parseSubTextIsolated(body, subId);
               }
               if (parsed.isNotEmpty) {
-                final isHappUa = ua.toLowerCase().startsWith('happ/');
-                if (!isHappUa && LinkParser.bodyHasInvalidStubHost(body)) {
+                final isHappUa = ua.toLowerCase().startsWith('happ');
+                final hasStubs =
+                    droppedStubs > 0 || LinkParser.bodyHasInvalidStubHost(body);
+                if (!isHappUa && hasStubs) {
                   if (degradedBest == null || parsed.length > degradedBest.$1.length) {
                     degradedBest = (parsed, attemptResp, body);
                   }
@@ -1808,7 +1906,8 @@ class AppController extends ChangeNotifier {
             } on SocketException catch (e) {
               lastHttpErr = e.message.isNotEmpty ? e.message : '$e';
               debugPrint('[tachyon-sub] http socket error (viaProxy=$viaProxy): $e');
-              break;
+              if (++networkErrors >= 3) break;
+              continue;
             } on HandshakeException catch (e) {
               lastHttpErr = e.message.isNotEmpty ? e.message : '$e';
               debugPrint('[tachyon-sub] http tls error (viaProxy=$viaProxy): $e');
@@ -1816,7 +1915,8 @@ class AppController extends ChangeNotifier {
             } on TimeoutException catch (e) {
               lastHttpErr = 'Таймаут соединения';
               debugPrint('[tachyon-sub] http timeout (viaProxy=$viaProxy): $e');
-              break;
+              if (++networkErrors >= 3) break;
+              continue;
             } catch (e) {
               lastHttpErr = '$e';
               debugPrint('[tachyon-sub] http error (viaProxy=$viaProxy, ua=$ua): $e');
@@ -2284,6 +2384,42 @@ class AppController extends ChangeNotifier {
     await _update(_settings.copyWith(themeMode: mode));
   }
 
+  Future<void> setLanguage(String lang) async {
+    final normalized = lang.trim().toLowerCase() == 'en' ? 'en' : 'ru';
+    AppLocale.setLocale(normalized);
+    await _update(_settings.copyWith(language: normalized));
+  }
+
+  Future<void> setPrivacyMode(bool enabled) async {
+    await _update(_settings.copyWith(privacyMode: enabled));
+  }
+
+  Future<void> setUpdateChannel(String channel) async {
+    final normalized = switch (channel.trim().toLowerCase()) {
+      'stable' => 'stable',
+      'beta' => 'beta',
+      _ => 'auto',
+    };
+    await _update(_settings.copyWith(updateChannel: normalized));
+  }
+
+  Future<void> setAdBlockEnabled(bool enabled) async {
+    await _update(_settings.copyWith(adBlockEnabled: enabled));
+    if (enabled) {
+      unawaited(ensureRequiredListsDownloaded());
+    }
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setAutoSuppressUpstreamFakeIp(bool enabled) async {
+    await _update(_settings.copyWith(autoSuppressUpstreamFakeIp: enabled));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
   /// Меняет настройки десинхронизации пакетов (Desync).
   Future<void> setDesync(DesyncSettings desync) async {
     await _update(_settings.copyWith(desync: desync));
@@ -2556,8 +2692,13 @@ class AppController extends ChangeNotifier {
     );
     notifyListeners();
 
+    await detectUpstreamFakeIp();
+
     final error = await bridge.start(
-      config.encode(),
+      config.encode(
+        suppressFakeIp: _upstreamFakeIpDetected,
+        adBlockEnabled: _settings.adBlockEnabled,
+      ),
       allowedApps: _allowedApps,
       disallowedApps: _disallowedApps,
       serverName: currentServer,
@@ -4144,7 +4285,12 @@ class AppController extends ChangeNotifier {
         _tunnel = _tunnel.copyWith(pausedWifiSsid: info.pausedWifiSsid);
       }
       if (ssidOrNetChanged && _settings.homeWifiMode) {
-        unawaited(bridge.recheckHomeWifi());
+        unawaited(
+          bridge.recheckHomeWifi(
+            homeWifiMode: _settings.homeWifiMode,
+            trustedWifiSsids: _settings.trustedWifiSsids,
+          ),
+        );
       }
       if (ssidOrNetChanged &&
           (_settings.wifiProfileId.isNotEmpty ||
@@ -4169,7 +4315,10 @@ class AppController extends ChangeNotifier {
     }
     await _update(_settings.copyWith(homeWifiMode: enabled));
     await refreshWifiInfo();
-    await bridge.recheckHomeWifi();
+    await bridge.recheckHomeWifi(
+      homeWifiMode: enabled,
+      trustedWifiSsids: _settings.trustedWifiSsids,
+    );
     if (enabled &&
         !_tunnel.status.isActive &&
         !_tunnel.isPausedByWifi &&
@@ -4199,7 +4348,10 @@ class AppController extends ChangeNotifier {
       ),
     );
     await refreshWifiInfo();
-    await bridge.recheckHomeWifi();
+    await bridge.recheckHomeWifi(
+      homeWifiMode: true,
+      trustedWifiSsids: next,
+    );
     if (!_tunnel.status.isActive &&
         !_tunnel.isPausedByWifi &&
         isCurrentWifiTrusted &&
@@ -4215,7 +4367,10 @@ class AppController extends ChangeNotifier {
         .where((s) => s.trim().toLowerCase() != target)
         .toList(growable: false);
     await _update(_settings.copyWith(trustedWifiSsids: next));
-    await bridge.recheckHomeWifi();
+    await bridge.recheckHomeWifi(
+      homeWifiMode: _settings.homeWifiMode,
+      trustedWifiSsids: next,
+    );
     await refreshWifiInfo();
   }
 
@@ -4236,6 +4391,7 @@ class AppController extends ChangeNotifier {
       final decoded = jsonDecode(raw.trim());
       if (decoded is! Map) return false;
       final imported = AppSettings.fromJson(Map<String, Object?>.from(decoded));
+      AppLocale.setLocale(imported.language);
       await _update(imported);
       return true;
     } catch (e) {
@@ -4944,17 +5100,67 @@ class AppController extends ChangeNotifier {
     return v;
   }
 
-  static int _compareSemver(String a, String b) {
-    final pa = a.replaceFirst(RegExp(r'^v'), '').split(RegExp(r'[.-]'));
-    final pb = b.replaceFirst(RegExp(r'^v'), '').split(RegExp(r'[.-]'));
-    final len = pa.length > pb.length ? pa.length : pb.length;
+  static bool _isPrerelease(String v) {
+    final clean = v.trim().replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+    final withoutBuild = clean.split('+').first;
+    return withoutBuild.contains('-');
+  }
+
+  static int _majorOfVersion(String v) {
+    final clean = v.trim().replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+    final core = clean.split('+').first.split('-').first;
+    final parts = core.split('.');
+    return parts.isNotEmpty ? (int.tryParse(parts.first) ?? 0) : 0;
+  }
+
+  static int compareSemver(String a, String b) {
+    String strip(String s) =>
+        s.trim().replaceFirst(RegExp(r'^v', caseSensitive: false), '').split('+').first;
+    final sa = strip(a);
+    final sb = strip(b);
+    final idxA = sa.indexOf('-');
+    final idxB = sb.indexOf('-');
+    final coreA = idxA >= 0 ? sa.substring(0, idxA) : sa;
+    final coreB = idxB >= 0 ? sb.substring(0, idxB) : sb;
+    final preA = idxA >= 0 ? sa.substring(idxA + 1) : '';
+    final preB = idxB >= 0 ? sb.substring(idxB + 1) : '';
+
+    final numsA = coreA.split('.');
+    final numsB = coreB.split('.');
+    final len = numsA.length > numsB.length ? numsA.length : numsB.length;
     for (var i = 0; i < len; i++) {
-      final na = i < pa.length ? (int.tryParse(pa[i]) ?? 0) : 0;
-      final nb = i < pb.length ? (int.tryParse(pb[i]) ?? 0) : 0;
+      final na = i < numsA.length ? (int.tryParse(numsA[i]) ?? 0) : 0;
+      final nb = i < numsB.length ? (int.tryParse(numsB[i]) ?? 0) : 0;
       if (na != nb) return na.compareTo(nb);
+    }
+
+    if (preA.isEmpty && preB.isEmpty) return 0;
+    if (preA.isEmpty) return 1;
+    if (preB.isEmpty) return -1;
+
+    final pa = preA.split('.');
+    final pb = preB.split('.');
+    final preLen = pa.length > pb.length ? pa.length : pb.length;
+    for (var i = 0; i < preLen; i++) {
+      if (i >= pa.length) return -1;
+      if (i >= pb.length) return 1;
+      final ia = int.tryParse(pa[i]);
+      final ib = int.tryParse(pb[i]);
+      if (ia != null && ib != null) {
+        if (ia != ib) return ia.compareTo(ib);
+      } else if (ia != null) {
+        return -1;
+      } else if (ib != null) {
+        return 1;
+      } else {
+        final cmp = pa[i].compareTo(pb[i]);
+        if (cmp != 0) return cmp;
+      }
     }
     return 0;
   }
+
+  static int _compareSemver(String a, String b) => compareSemver(a, b);
 
   /// Вспомогательный запрос текста/JSON с автоповтором через туннель и напрямую.
   Future<String?> _fetchTextWithFallback(
@@ -5002,6 +5208,32 @@ class AppController extends ChangeNotifier {
     return null;
   }
 
+  Map<String, dynamic>? _pickGithubRelease(
+    String rawBody, {
+    required bool includePrereleases,
+  }) {
+    final decoded = jsonDecode(rawBody);
+    final list = decoded is List
+        ? decoded
+        : (decoded is Map ? [decoded] : const <dynamic>[]);
+    Map<String, dynamic>? best;
+    var bestVer = '';
+    for (final item in list) {
+      if (item is! Map) continue;
+      if (item['draft'] == true) continue;
+      final tag = (item['tag_name'] ?? '').toString().trim();
+      final ver = tag.replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+      if (ver.isEmpty || ver.toLowerCase() == 'latest') continue;
+      final isPre = item['prerelease'] == true || _isPrerelease(ver);
+      if (!includePrereleases && isPre) continue;
+      if (best == null || compareSemver(ver, bestVer) > 0) {
+        best = Map<String, dynamic>.from(item);
+        bestVer = ver;
+      }
+    }
+    return best;
+  }
+
   /// Проверяет наличие новых релизов `tachyon-core` и `tachyon-proxy` на GitHub.
   Future<void> checkUpdates() async {
     if (_checkingUpdates) return;
@@ -5010,6 +5242,8 @@ class AppController extends ChangeNotifier {
     _latestCoreSha256 = '';
     _latestApkSha256 = '';
     _latestIpaSha256 = '';
+    _latestCoreMinAppVersion = '';
+    _latestAppDownloadTag = '';
     notifyListeners();
 
     try {
@@ -5021,20 +5255,32 @@ class AppController extends ChangeNotifier {
         'x86_64' => 'x86_64',
         _ => 'arm64-v8a',
       };
+      final chan = _settings.updateChannel;
+      final includeBetaApp =
+          chan == 'beta' || (chan == 'auto' && _isPrerelease(appVersion));
+      final includeBetaCore = chan == 'beta' ||
+          (chan == 'auto' &&
+              (_isPrerelease(appVersion) || _isPrerelease(_installedCoreVersion)));
 
-      // 1. Проверяем последний релиз ядра Dushnilin/tachyon-core
+      // 1. Проверяем последний релиз ядра Dushnilin/tachyon-core с учётом канала
+      final coreUrl = includeBetaCore
+          ? 'https://api.github.com/repos/Dushnilin/tachyon-core/releases?per_page=15'
+          : 'https://api.github.com/repos/Dushnilin/tachyon-core/releases/latest';
       final coreBody = await _fetchTextWithFallback(
-        'https://api.github.com/repos/Dushnilin/tachyon-core/releases/latest',
+        coreUrl,
         headers: const {'Accept': 'application/vnd.github+json'},
       );
       if (coreBody != null) {
-        final json = jsonDecode(coreBody);
-        if (json is Map && json['tag_name'] != null) {
-          _latestCoreVersion = json['tag_name']
+        final rel = _pickGithubRelease(
+          coreBody,
+          includePrereleases: includeBetaCore,
+        );
+        if (rel != null && rel['tag_name'] != null) {
+          _latestCoreVersion = rel['tag_name']
               .toString()
               .replaceFirst(RegExp(r'^v'), '')
               .trim();
-          final assets = json['assets'];
+          final assets = rel['assets'];
           if (assets is List) {
             for (final a in assets) {
               if (a is Map) {
@@ -5052,7 +5298,7 @@ class AppController extends ChangeNotifier {
         }
       }
 
-      // 2. Проверяем version.json или последний релиз Dushnilin/tachyon-proxy
+      // 2. Проверяем version.json и релизы Dushnilin/tachyon-proxy с учётом канала
       final ts = DateTime.now().millisecondsSinceEpoch;
       final verBody = await _fetchTextWithFallback(
             'https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/version.json?t=$ts',
@@ -5073,8 +5319,16 @@ class AppController extends ChangeNotifier {
               .toString()
               .replaceFirst(RegExp(r'^v'), '')
               .trim();
-          if (av.isNotEmpty) _latestAppVersion = av;
+          final minApp = (json['min_app_version'] ?? '')
+              .toString()
+              .replaceFirst(RegExp(r'^v'), '')
+              .trim();
+          if (minApp.isNotEmpty) _latestCoreMinAppVersion = minApp;
+          if (av.isNotEmpty && (includeBetaApp || !_isPrerelease(av))) {
+            _latestAppVersion = av;
+          }
           if (cv.isNotEmpty &&
+              (includeBetaCore || !_isPrerelease(cv)) &&
               (_latestCoreVersion.isEmpty ||
                   _compareSemver(cv, _latestCoreVersion) > 0)) {
             _latestCoreVersion = cv;
@@ -5095,21 +5349,28 @@ class AppController extends ChangeNotifier {
             kind: 'ipa',
           );
         }
-      } else {
-        final appBody = await _fetchTextWithFallback(
-          'https://api.github.com/repos/Dushnilin/tachyon-proxy/releases/latest',
-          headers: const {'Accept': 'application/vnd.github+json'},
+      }
+
+      final appRelUrl = includeBetaApp
+          ? 'https://api.github.com/repos/Dushnilin/tachyon-proxy/releases?per_page=15'
+          : 'https://api.github.com/repos/Dushnilin/tachyon-proxy/releases/latest';
+      final appBody = await _fetchTextWithFallback(
+        appRelUrl,
+        headers: const {'Accept': 'application/vnd.github+json'},
+      );
+      if (appBody != null) {
+        final rel = _pickGithubRelease(
+          appBody,
+          includePrereleases: includeBetaApp,
         );
-        if (appBody != null) {
-          final json = jsonDecode(appBody);
-          if (json is Map && json['tag_name'] != null) {
-            final tag = json['tag_name']
-                .toString()
-                .replaceFirst(RegExp(r'^v'), '')
-                .trim();
-            if (tag != 'latest' && tag.isNotEmpty) {
-              _latestAppVersion = tag;
-            }
+        if (rel != null && rel['tag_name'] != null) {
+          final rawTag = rel['tag_name'].toString().trim();
+          final ver = rawTag.replaceFirst(RegExp(r'^v'), '').trim();
+          if (ver.isNotEmpty &&
+              (_latestAppVersion.isEmpty ||
+                  _compareSemver(ver, _latestAppVersion) >= 0)) {
+            _latestAppVersion = ver;
+            _latestAppDownloadTag = rawTag;
           }
         }
       }
@@ -5119,10 +5380,10 @@ class AppController extends ChangeNotifier {
 
       if (hasCoreUpdate || hasAppUpdate) {
         _updateStatusText =
-            'Доступно обновление: Приложение v$_latestAppVersion · Ядро v$_latestCoreVersion';
+            'Доступно обновление ($chan): Приложение v$_latestAppVersion · Ядро v$_latestCoreVersion';
       } else {
         _updateStatusText =
-            'Установлены актуальные версии (Приложение v$appVersion · Ядро v$_installedCoreVersion)';
+            'Установлены актуальные версии ($chan): Приложение v$appVersion · Ядро v$_installedCoreVersion';
       }
     } catch (e) {
       _updateStatusText = 'Не удалось проверить обновления: $e';
@@ -5413,6 +5674,20 @@ class AppController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    if (_latestCoreVersion.isNotEmpty &&
+        _majorOfVersion(_latestCoreVersion) > maxCompatibleCoreMajor) {
+      _updateStatusText =
+          'Ядро v$_latestCoreVersion имеет несовместимый ABI (major > $maxCompatibleCoreMajor) — сначала обновите приложение';
+      notifyListeners();
+      return;
+    }
+    if (_latestCoreMinAppVersion.isNotEmpty &&
+        _compareSemver(appVersion, _latestCoreMinAppVersion) < 0) {
+      _updateStatusText =
+          'Ядро v$_latestCoreVersion требует приложение v$_latestCoreMinAppVersion или новее (сейчас v$appVersion)';
+      notifyListeners();
+      return;
+    }
     _updatingEngine = true;
     _updateProgress = 0.02;
     _updateStatusText = 'Подготовка загрузчика ядра tachyon-core...';
@@ -5517,7 +5792,11 @@ class AppController extends ChangeNotifier {
       if (Platform.isIOS) {
         const ipaName = 'tachyon-proxy-ios.ipa';
         final ipaFile = File('${updateDir.path}/$ipaName');
-        const candidateIpaUrls = <String>[
+        final candidateIpaUrls = <String>[
+          if (_latestAppDownloadTag.isNotEmpty) ...[
+            'https://github.com/Dushnilin/tachyon-proxy/releases/download/$_latestAppDownloadTag/tachyon-proxy-ios.ipa',
+            'https://ghfast.top/https://github.com/Dushnilin/tachyon-proxy/releases/download/$_latestAppDownloadTag/tachyon-proxy-ios.ipa',
+          ],
           'https://github.com/Dushnilin/tachyon-proxy/releases/latest/download/tachyon-proxy-ios.ipa',
           'https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa',
           'https://ghfast.top/https://github.com/Dushnilin/tachyon-proxy/releases/latest/download/tachyon-proxy-ios.ipa',
@@ -5565,6 +5844,10 @@ class AppController extends ChangeNotifier {
         } catch (_) {}
       }
       final candidateApkUrls = <String>[
+        if (_latestAppDownloadTag.isNotEmpty) ...[
+          'https://github.com/Dushnilin/tachyon-proxy/releases/download/$_latestAppDownloadTag/tachyon-proxy-$abiSuffix.apk',
+          'https://ghfast.top/https://github.com/Dushnilin/tachyon-proxy/releases/download/$_latestAppDownloadTag/tachyon-proxy-$abiSuffix.apk',
+        ],
         'https://github.com/Dushnilin/tachyon-proxy/releases/latest/download/tachyon-proxy-$abiSuffix.apk',
         'https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-$abiSuffix.apk',
         'https://ghfast.top/https://github.com/Dushnilin/tachyon-proxy/releases/latest/download/tachyon-proxy-$abiSuffix.apk',
@@ -5631,6 +5914,12 @@ class AppController extends ChangeNotifier {
           idsToUpdate.add(rs.id);
         }
       }
+      if (_settings.adBlockEnabled) {
+        idsToUpdate.add('ads_hagezi_pro');
+        if (Platform.isAndroid) {
+          idsToUpdate.add('android_ads_block');
+        }
+      }
       if (idsToUpdate.isEmpty) {
         for (final svc in BuiltInService.catalog) {
           if (svc.trsId.isNotEmpty) {
@@ -5667,8 +5956,375 @@ class AppController extends ChangeNotifier {
   Future<void> installUpdate({bool preferEngineOnly = false}) =>
       preferEngineOnly ? updateEngineOnly() : updateAppOnly();
 
+  static bool _isFakeIpAddress(InternetAddress addr) {
+    final raw = addr.rawAddress;
+    if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
+      return raw[0] == 198 && (raw[1] == 18 || raw[1] == 19);
+    }
+    if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+      return raw[0] == 0xfc && (raw[1] & 0xc0) == 0x00;
+    }
+    return false;
+  }
+
+  /// Проверяет, используется ли FakeIP выше по маршруту (например, на роутере),
+  /// чтобы автоматически подавить локальный FakeIP и избежать конфликта DNS.
+  Future<bool> detectUpstreamFakeIp() async {
+    if (!_settings.autoSuppressUpstreamFakeIp || !_settings.dns.fakeIp) {
+      _upstreamFakeIpDetected = false;
+      return false;
+    }
+    try {
+      final addrs = await InternetAddress.lookup('cloudflare.com')
+          .timeout(const Duration(milliseconds: 350));
+      final found = addrs.any(_isFakeIpAddress);
+      _upstreamFakeIpDetected = found;
+      return found;
+    } catch (_) {
+      _upstreamFakeIpDetected = false;
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> _clashApiJson(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final uri = Uri.parse('http://127.0.0.1:19090$path');
+      final req = await client.openUrl(method, uri).timeout(timeout);
+      req.headers.set('Accept', 'application/json');
+      if (body != null) {
+        req.headers.set('Content-Type', 'application/json; charset=utf-8');
+        req.write(jsonEncode(body));
+      }
+      final resp = await req.close().timeout(timeout);
+      final text = await resp.transform(utf8.decoder).join().timeout(timeout);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) return null;
+      if (text.trim().isEmpty) return <String, dynamic>{'status': 'ok'};
+      final decoded = jsonDecode(text);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      if (decoded is List) return <String, dynamic>{'items': decoded};
+      return <String, dynamic>{'value': decoded};
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<Map<String, dynamic>?> fetchFlightLog() =>
+      _clashApiJson('GET', '/tachyon/flight');
+
+  Future<bool> clearFlightLog() async =>
+      await _clashApiJson('DELETE', '/tachyon/flight') != null;
+
+  Future<Map<String, dynamic>?> routeExplain(String host) {
+    final clean = host.trim();
+    if (clean.isEmpty) return Future.value(null);
+    return _clashApiJson(
+      'GET',
+      '/tachyon/route-check?host=${Uri.encodeQueryComponent(clean)}',
+    );
+  }
+
+  Future<Map<String, dynamic>?> runLeakAudit() =>
+      _clashApiJson('GET', '/tachyon/leak', timeout: const Duration(seconds: 8));
+
+  Future<Map<String, dynamic>?> fetchCoreMemory() =>
+      _clashApiJson('GET', '/tachyon/memory');
+
+  Future<Map<String, dynamic>?> trimCoreMemory() =>
+      _clashApiJson('POST', '/tachyon/memory/trim');
+
+  Future<Map<String, dynamic>?> fetchAdaptiveDesyncDomains() =>
+      _clashApiJson('GET', '/tachyon/desync/domains');
+
+  Future<bool> pinAdaptiveDesyncDomain(String domain, int recipeId) async =>
+      await _clashApiJson(
+        'POST',
+        '/tachyon/desync/domains',
+        body: <String, dynamic>{'domain': domain.trim(), 'recipe_id': recipeId},
+      ) !=
+      null;
+
+  Future<bool> clearAdaptiveDesyncDomains() async =>
+      await _clashApiJson('DELETE', '/tachyon/desync/domains') != null;
+
+  Future<Profile?> provisionWarpProfile({required bool useMasque}) async {
+    try {
+      final profile = await WarpProvisioner.registerViaCoreApi(
+        useMasque: useMasque,
+      );
+      await addProfile(profile);
+      await selectProfile(profile.id);
+      return profile;
+    } catch (e) {
+      _lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  String buildSupportBundle({
+    Map<String, dynamic>? health,
+    Map<String, dynamic>? leakAudit,
+    Map<String, dynamic>? memoryStats,
+    List<dynamic>? flightEntries,
+  }) =>
+      SupportBundleBuilder.buildJson(
+        appVersion: appVersion,
+        coreVersion: _installedCoreVersion,
+        abi: Platform.isIOS ? 'ios-arm64' : Platform.operatingSystem,
+        settingsJson: _settings.toJson(),
+        logs: _logs,
+        health: health,
+        leakAudit: leakAudit,
+        memoryStats: memoryStats,
+        flightEntries: flightEntries,
+      );
+
   /// Список установленных приложений.
   Future<List<InstalledApp>> installedApps() => bridge.installedApps();
+
+  /// Экспорт конфигурации в единый URI-билет `tachyon://ticket/...`.
+  String exportTransferTicket() {
+    final subs = [
+      for (final s in _settings.subscriptions)
+        if (s.url.trim().isNotEmpty)
+          TransferTicketSubscription(
+            name: s.name.trim(),
+            url: s.url.trim(),
+            intervalMin: (s.autoUpdateHours > 0 ? s.autoUpdateHours : 6) * 60,
+          ),
+    ];
+    final nodes = <String>[
+      for (final p in _settings.profiles)
+        if (p.subscriptionId.isEmpty && p.type != 'urltest' && p.type != 'selector')
+          p.toShareUri(),
+    ];
+    final trsLists = [
+      for (final rs in _settings.ruleSets)
+        if (rs.enabled && rs.action != 'off') rs.id,
+    ];
+    final customDomains = <String>[];
+    final bypassDomains = <String>[];
+    for (final rule in _settings.customRules) {
+      if (!rule.enabled || rule.value.trim().isEmpty) continue;
+      if (rule.action == 'direct') {
+        bypassDomains.add(rule.value.trim());
+      } else {
+        customDomains.add(rule.value.trim());
+      }
+    }
+    final ticket = ClientTransferTicket(
+      v: 1,
+      source: 'mobile',
+      name: 'Tachyon Proxy',
+      subscriptions: subs,
+      nodes: nodes,
+      trsLists: trsLists,
+      customDomains: customDomains,
+      bypassDomains: bypassDomains,
+      dns: TransferTicketDns(
+        upstream: _settings.dns.servers.isNotEmpty ? _settings.dns.servers.first : '',
+        fakeip: _settings.dns.fakeIp,
+      ),
+    );
+    return ticket.encode();
+  }
+
+  /// Импорт единого билета переноса `tachyon://ticket/...` (слияние подписок, узлов и правил).
+  Future<int> importTransferTicket(String raw) async {
+    final ticket = ClientTransferTicket.decode(raw);
+    var added = 0;
+
+    final parser = LinkParser();
+    final newProfiles = <Profile>[];
+    for (final link in ticket.nodes) {
+      final p = parser.parse(link);
+      if (p != null && !_settings.profiles.any((ex) => ex.id == p.id)) {
+        newProfiles.add(p);
+        added++;
+      }
+    }
+
+    final existingRules = List<CustomRule>.from(_settings.customRules);
+    for (final d in ticket.customDomains) {
+      final clean = d.trim();
+      if (clean.isNotEmpty && !existingRules.any((r) => r.value == clean && r.action == 'proxy')) {
+        existingRules.add(CustomRule(
+          id: 'tk_p_${existingRules.length}_${clean.hashCode.abs()}',
+          type: 'domain_suffix',
+          value: clean,
+          action: 'proxy',
+        ));
+        added++;
+      }
+    }
+    for (final d in ticket.bypassDomains) {
+      final clean = d.trim();
+      if (clean.isNotEmpty && !existingRules.any((r) => r.value == clean && r.action == 'direct')) {
+        existingRules.add(CustomRule(
+          id: 'tk_d_${existingRules.length}_${clean.hashCode.abs()}',
+          type: 'domain_suffix',
+          value: clean,
+          action: 'direct',
+        ));
+        added++;
+      }
+    }
+
+    final updatedRuleSets = [
+      for (final rs in _settings.ruleSets)
+        ticket.trsLists.contains(rs.id) && !rs.enabled
+            ? rs.copyWith(enabled: true, action: 'proxy')
+            : rs,
+    ];
+
+    var dns = _settings.dns;
+    if (ticket.dns.upstream.trim().isNotEmpty && !dns.servers.contains(ticket.dns.upstream.trim())) {
+      dns = dns.copyWith(
+        autoSelect: false,
+        servers: [ticket.dns.upstream.trim(), ...dns.servers],
+      );
+    }
+
+    await _update(_settings.copyWith(
+      profiles: [..._settings.profiles, ...newProfiles],
+      customRules: existingRules,
+      ruleSets: updatedRuleSets,
+      dns: dns,
+    ));
+
+    for (final sub in ticket.subscriptions) {
+      final u = sub.url.trim();
+      if (u.isEmpty || _settings.subscriptions.any((ex) => ex.url == u)) continue;
+      await addSubscription(u);
+      added++;
+    }
+    notifyListeners();
+    return added;
+  }
+
+  /// Поиск роутера Tachyon в локальной сети по `:1680/api/discovery` с таймаутом 800 мс.
+  Future<Map<String, dynamic>?> discoverLocalTachyonRouter() async {
+    final candidates = <String>{
+      '192.168.1.1',
+      '192.168.0.1',
+      '10.0.0.1',
+    };
+    try {
+      final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          final parts = addr.address.split('.');
+          if (parts.length == 4 &&
+              (parts[0] == '192' || parts[0] == '10' || parts[0] == '172')) {
+            candidates.add('${parts[0]}.${parts[1]}.${parts[2]}.1');
+          }
+        }
+      }
+    } catch (_) {}
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 800);
+    try {
+      Map<String, dynamic>? found;
+      await Future.wait(candidates.map((ip) async {
+        try {
+          final uri = Uri.parse('http://$ip:1680/api/discovery');
+          final req = await client.getUrl(uri).timeout(const Duration(milliseconds: 800));
+          final resp = await req.close().timeout(const Duration(milliseconds: 800));
+          if (resp.statusCode == 200) {
+            final body = await resp.transform(utf8.decoder).join();
+            final map = jsonDecode(body);
+            if (map is Map && map['service'] == 'tachyon-router') {
+              found ??= Map<String, dynamic>.from(map);
+            }
+          } else {
+            await resp.drain();
+          }
+        } catch (_) {}
+      }));
+      return found;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Калибровка Auto-TTL маркировки исходящих пакетов для режима десинхронизации.
+  Future<String> calibrateAutoTtl() async {
+    final prevMode = _settings.routingMode;
+    _desyncTestStatus = AppLocale.tr(
+      'Калибровка Auto-TTL (проверка меток пакетов)...',
+      'Calibrating Auto-TTL packet fooling...',
+    );
+    notifyListeners();
+    try {
+      const modes = [
+        ('autottl', 'AutoTTL'),
+        ('badseq', 'BadSeq'),
+        ('md5', 'TCP MD5'),
+        ('badsum', 'BadSum'),
+      ];
+      String bestFooling = 'autottl';
+      String bestLabel = 'AutoTTL';
+      var bestMs = 1 << 30;
+      for (final (fooling, label) in modes) {
+        await _update(_settings.copyWith(
+          routingMode: RoutingMode.desync,
+          desync: _settings.desync.copyWith(
+            enabled: true,
+            fooling: fooling,
+            autoTune: false,
+          ),
+        ));
+        if (_tunnel.status.isActive) {
+          await _restartActiveTunnel();
+        }
+        final ms = await _probeHttpsViaCore(
+          'https://www.youtube.com/generate_204',
+          timeout: const Duration(milliseconds: 2000),
+        );
+        if (ms >= 0 && ms < bestMs) {
+          bestMs = ms;
+          bestFooling = fooling;
+          bestLabel = label;
+        }
+      }
+      await _update(_settings.copyWith(
+        routingMode: prevMode,
+        desync: _settings.desync.copyWith(
+          enabled: true,
+          fooling: bestFooling,
+          autoTune: bestFooling == 'autottl',
+        ),
+      ));
+      if (_tunnel.status.isActive) {
+        await _restartActiveTunnel();
+      }
+      _desyncTestStatus = bestMs < (1 << 29)
+          ? AppLocale.tr(
+              'Калибровка завершена: $bestLabel ($bestMs мс)',
+              'Calibration done: $bestLabel ($bestMs ms)',
+            )
+          : AppLocale.tr(
+              'Установлен режим маркировки: AutoTTL',
+              'Applied fooling mode: AutoTTL',
+            );
+      return bestFooling;
+    } finally {
+      if (_settings.routingMode != prevMode) {
+        await _update(_settings.copyWith(routingMode: prevMode));
+      }
+      notifyListeners();
+    }
+  }
 
   /// Приватный каталог приложения: туда кладутся списки правил.
   Future<String> filesDirectory() => bridge.filesDir();

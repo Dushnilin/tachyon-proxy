@@ -9,8 +9,10 @@ import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
 import '../../app/widgets/qr_code_view.dart';
 import '../../core/app_controller.dart';
+import '../../core/l10n/app_locale.dart';
 import '../../core/models/app_rules.dart';
 import '../../core/services/core_bridge.dart';
+import '../../core/services/privacy_mask.dart';
 import '../../features/apps/apps_screen.dart';
 import '../../features/connections/connections_screen.dart';
 import '../../features/diagnostics/diagnostics_screen.dart';
@@ -39,6 +41,45 @@ class _SettingsTabState extends State<SettingsTab> {
   String _version = '';
   _SettingsSubPage _page = _SettingsSubPage.network;
   List<String> _lanAddresses = const [];
+  Map<String, dynamic>? _coreMemory;
+  bool _loadingCoreMemory = false;
+
+  Future<void> _refreshCoreMemory(AppController controller) async {
+    if (_loadingCoreMemory) return;
+    setState(() => _loadingCoreMemory = true);
+    final mem = await controller.fetchCoreMemory();
+    if (!mounted) return;
+    setState(() {
+      _coreMemory = mem;
+      _loadingCoreMemory = false;
+    });
+  }
+
+  Future<void> _trimCoreMemory(AppController controller) async {
+    setState(() => _loadingCoreMemory = true);
+    final res = await controller.trimCoreMemory();
+    final mem = await controller.fetchCoreMemory();
+    if (!mounted) return;
+    setState(() {
+      _coreMemory = mem ?? res;
+      _loadingCoreMemory = false;
+    });
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(
+          res != null
+              ? AppLocale.tr(
+                  'Память ядра освобождена (trim)',
+                  'Core memory trimmed',
+                )
+              : AppLocale.tr(
+                  'Ядро не активно или trim недоступен',
+                  'Core inactive or trim unavailable',
+                ),
+        ),
+      ),
+    );
+  }
 
   Future<void> _refreshLanIps() async {
     try {
@@ -301,6 +342,37 @@ class _SettingsTabState extends State<SettingsTab> {
                         ),
                         const Hairline(),
                         SwitchRow(
+                          title: AppLocale.tr(
+                            'Фильтрация рекламы (AdBlock)',
+                            'Ad blocking (AdBlock)',
+                          ),
+                          subtitle: AppLocale.tr(
+                            'Локальные правила reject + списки ads_hagezi_pro',
+                            'Local reject rules + ads_hagezi_pro lists',
+                          ),
+                          value: settings.adBlockEnabled,
+                          onChanged: controller.setAdBlockEnabled,
+                        ),
+                        const Hairline(),
+                        SwitchRow(
+                          title: AppLocale.tr(
+                            'Авто-подавление upstream FakeIP',
+                            'Auto-suppress upstream FakeIP',
+                          ),
+                          subtitle: controller.upstreamFakeIpDetected
+                              ? AppLocale.tr(
+                                  'Обнаружен FakeIP на роутере — локальный FakeIP подавлен',
+                                  'Upstream FakeIP detected — local FakeIP suppressed',
+                                )
+                              : AppLocale.tr(
+                                  'Отключать локальный FakeIP при работе за роутером с FakeIP',
+                                  'Disable local FakeIP when upstream router already uses FakeIP',
+                                ),
+                          value: settings.autoSuppressUpstreamFakeIp,
+                          onChanged: controller.setAutoSuppressUpstreamFakeIp,
+                        ),
+                        const Hairline(),
+                        SwitchRow(
                           title: 'Раздавать прокси в LAN (0.0.0.0:2080)',
                           subtitle: 'Доступ для устройств в домашней сети',
                           value: settings.allowLan,
@@ -329,7 +401,7 @@ class _SettingsTabState extends State<SettingsTab> {
                                         child: Text(
                                           _lanAddresses.isEmpty
                                               ? 'IP не определён — проверьте Wi-Fi или точку доступа'
-                                              : 'Адрес прокси: ${_lanAddresses.map((ip) => '$ip:2080').join(' · ')}',
+                                              : 'Адрес прокси: ${_lanAddresses.map((ip) => '${controller.privacyMode ? PrivacyMask.maskIp(ip) : ip}:2080').join(' · ')}',
                                           style: TextStyle(
                                             fontSize: 12,
                                             fontWeight: FontWeight.w600,
@@ -358,7 +430,7 @@ class _SettingsTabState extends State<SettingsTab> {
                                             ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                                               SnackBar(
                                                 content: Text(
-                                                  'Скопировано: ${_lanAddresses.first} (порт 2080)',
+                                                  'Скопировано: ${controller.privacyMode ? PrivacyMask.maskIp(_lanAddresses.first) : _lanAddresses.first} (порт 2080)',
                                                 ),
                                               ),
                                             );
@@ -851,6 +923,42 @@ class _SettingsTabState extends State<SettingsTab> {
                           ),
                         ],
                         const SizedBox(height: Space.sm),
+                        Row(
+                          children: [
+                            Text(
+                              AppLocale.tr('Канал:', 'Channel:'),
+                              style: TextStyle(fontSize: 12, color: tokens.muted),
+                            ),
+                            const SizedBox(width: Space.sm),
+                            Expanded(
+                              child: Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  for (final ch in const [
+                                    ('auto', 'auto'),
+                                    ('stable', 'stable'),
+                                    ('beta', 'beta (+rc)'),
+                                  ])
+                                    FocusableTap(
+                                      onTap: () async {
+                                        await controller.setUpdateChannel(ch.$1);
+                                        await controller.checkUpdates();
+                                      },
+                                      child: Pill(
+                                        label: ch.$2,
+                                        color: settings.updateChannel == ch.$1
+                                            ? tokens.accent
+                                            : tokens.faint,
+                                        filled: settings.updateChannel == ch.$1,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: Space.sm),
                         OutlinedButton.icon(
                           style: OutlinedButton.styleFrom(
                             visualDensity: VisualDensity.compact,
@@ -869,6 +977,128 @@ class _SettingsTabState extends State<SettingsTab> {
                           label: const Text(
                             'Проверить обновления на GitHub',
                             style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: Space.md),
+                  SectionLabel(
+                    AppLocale.tr(
+                      'Интерфейс, приватность и память ядра',
+                      'Interface, privacy & core memory',
+                    ),
+                  ),
+                  HairlineCard(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: Space.md,
+                      vertical: Space.sm,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              AppLocale.tr('Язык / Language', 'Language'),
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                color: tokens.ink,
+                              ),
+                            ),
+                            const Spacer(),
+                            for (final lang in const [('ru', 'RU'), ('en', 'EN')]) ...[
+                              FocusableTap(
+                                onTap: () => controller.setLanguage(lang.$1),
+                                child: Pill(
+                                  label: lang.$2,
+                                  color: settings.language == lang.$1
+                                      ? tokens.accent
+                                      : tokens.faint,
+                                  filled: settings.language == lang.$1,
+                                ),
+                              ),
+                              if (lang.$1 == 'ru') const SizedBox(width: 6),
+                            ],
+                          ],
+                        ),
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 6),
+                          child: Hairline(),
+                        ),
+                        SwitchRow(
+                          title: AppLocale.tr('Режим приватности', 'Privacy Mode'),
+                          subtitle: AppLocale.tr(
+                            'Скрывать IP, серверы, подписки и SSID в интерфейсе',
+                            'Mask IPs, server hosts, subscription URLs and SSIDs',
+                          ),
+                          value: settings.privacyMode,
+                          onChanged: controller.setPrivacyMode,
+                        ),
+                        const Hairline(),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      AppLocale.tr('Память ядра', 'Core Memory'),
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _coreMemory != null
+                                          ? _coreMemory!.entries
+                                              .take(4)
+                                              .map((e) => '${e.key}: ${e.value}')
+                                              .join(' · ')
+                                          : (controller.tunnel.status.isActive
+                                              ? AppLocale.tr(
+                                                  'Нажмите для запроса /tachyon/memory',
+                                                  'Tap to query /tachyon/memory',
+                                                )
+                                              : AppLocale.tr(
+                                                  'Доступно при активном туннеле',
+                                                  'Available while tunnel is active',
+                                                )),
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: tokens.muted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: AppLocale.tr('Обновить', 'Refresh'),
+                                visualDensity: VisualDensity.compact,
+                                onPressed: controller.tunnel.status.isActive &&
+                                        !_loadingCoreMemory
+                                    ? () => _refreshCoreMemory(controller)
+                                    : null,
+                                icon: const Icon(Icons.refresh_rounded, size: 17),
+                              ),
+                              const SizedBox(width: 4),
+                              FilledButton.tonal(
+                                onPressed: controller.tunnel.status.isActive &&
+                                        !_loadingCoreMemory
+                                    ? () => _trimCoreMemory(controller)
+                                    : null,
+                                child: Text(
+                                  AppLocale.tr('Trim Memory', 'Trim Memory'),
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],
@@ -896,6 +1126,32 @@ class _SettingsTabState extends State<SettingsTab> {
                         ),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: Space.sm),
+                  _CompactToolCard(
+                    icon: Icons.medical_information_outlined,
+                    title: 'Support Bundle (без секретов)',
+                    subtitle: 'обезличенный JSON-отчёт и хвост логов для поддержки',
+                    onTap: () async {
+                      final bundle = controller.buildSupportBundle();
+                      await Clipboard.setData(ClipboardData(text: bundle));
+                      await controller.shareText(
+                        bundle,
+                        subject: 'Tachyon Support Bundle',
+                      );
+                      if (context.mounted) {
+                        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              AppLocale.tr(
+                                'Обезличенный Support Bundle скопирован в буфер',
+                                'Redacted Support Bundle copied to clipboard',
+                              ),
+                            ),
+                          ),
+                        );
+                      }
+                    },
                   ),
                   const SizedBox(height: Space.sm),
                   Row(
@@ -1587,7 +1843,7 @@ class _HomeWifiSettingsCard extends StatelessWidget {
             title: 'Авто-пауза в домашних Wi-Fi сетях',
             subtitle: trusted.isEmpty
                 ? 'Отключать VPN при входе в выбранные сети (роутер с Tachyon)'
-                : 'Активно для сетей: ${trusted.join(", ")}',
+                : 'Активно для сетей: ${trusted.map((s) => controller.privacyMode ? PrivacyMask.maskSsid(s) : s).join(", ")}',
             value: settings.homeWifiMode,
             onChanged: controller.setHomeWifiMode,
           ),
@@ -1607,9 +1863,9 @@ class _HomeWifiSettingsCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     pausedSsid.isNotEmpty
-                        ? 'Авто-пауза: $pausedSsid'
+                        ? 'Авто-пауза: ${controller.privacyMode ? PrivacyMask.maskSsid(pausedSsid) : pausedSsid}'
                         : currentSsid.isNotEmpty
-                            ? 'Сеть: $currentSsid${isCurrentTrusted ? " (домашняя)" : ""}'
+                            ? 'Сеть: ${controller.privacyMode ? PrivacyMask.maskSsid(currentSsid) : currentSsid}${isCurrentTrusted ? " (домашняя)" : ""}'
                             : (isWifi
                                 ? (!hasPerm
                                     ? 'Нужен доступ к геолокации для чтения SSID'
@@ -1701,7 +1957,9 @@ class _HomeWifiSettingsCard extends StatelessWidget {
                             Icon(Icons.home_rounded, size: 12, color: tokens.accent),
                             const SizedBox(width: 4),
                             Text(
-                              ssid,
+                              controller.privacyMode
+                                  ? PrivacyMask.maskSsid(ssid)
+                                  : ssid,
                               style: TextStyle(
                                 fontSize: 11,
                                 fontFamily: 'monospace',
@@ -1718,7 +1976,7 @@ class _HomeWifiSettingsCard extends StatelessWidget {
                     FocusableTap(
                       onTap: () => controller.addTrustedWifiSsid(near),
                       child: Pill(
-                        label: '+ $near',
+                        label: '+ ${controller.privacyMode ? PrivacyMask.maskSsid(near) : near}',
                         color: tokens.muted,
                       ),
                     ),

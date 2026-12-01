@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
+import '../../core/l10n/app_locale.dart';
+import '../../core/services/privacy_mask.dart';
 
 /// Экран комплексной диагностики сети, проверки доступности сервисов,
 /// детектора IP/гео и встроенного спидтеста.
@@ -34,6 +37,20 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   int _downloadedBytes = 0;
   String _speedStatus =
       'Нажмите «Запустить спидтест» для замера пропускной способности';
+
+  final TextEditingController _routeHostCtrl = TextEditingController(text: 'youtube.com');
+  bool _checkingRoute = false;
+  Map<String, dynamic>? _routeExplain;
+  bool _checkingLeak = false;
+  Map<String, dynamic>? _leakAudit;
+  bool _loadingFlight = false;
+  Map<String, dynamic>? _flightLog;
+
+  @override
+  void dispose() {
+    _routeHostCtrl.dispose();
+    super.dispose();
+  }
 
   static const List<_ProbeTarget> _targets = [
     _ProbeTarget(
@@ -415,7 +432,9 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                               children: [
                                 Text(
                                   _ipInfo?.ip.isNotEmpty == true
-                                      ? _ipInfo!.ip
+                                      ? (controller.privacyMode
+                                          ? PrivacyMask.maskIp(_ipInfo!.ip)
+                                          : _ipInfo!.ip)
                                       : 'IP не определён',
                                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                                         fontWeight: FontWeight.w600,
@@ -426,12 +445,14 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                                 const SizedBox(height: 2),
                                 Text(
                                   _ipInfo != null
-                                      ? [
-                                          if (_ipInfo!.countryCode.isNotEmpty)
-                                            '[${_ipInfo!.countryCode}]',
-                                          if (_ipInfo!.country.isNotEmpty) _ipInfo!.country,
-                                          if (_ipInfo!.city.isNotEmpty) _ipInfo!.city,
-                                        ].join(' · ')
+                                      ? (controller.privacyMode
+                                          ? 'Скрыто (Режим приватности)'
+                                          : [
+                                              if (_ipInfo!.countryCode.isNotEmpty)
+                                                '[${_ipInfo!.countryCode}]',
+                                              if (_ipInfo!.country.isNotEmpty) _ipInfo!.country,
+                                              if (_ipInfo!.city.isNotEmpty) _ipInfo!.city,
+                                            ].join(' · '))
                                       : 'Нажмите обновить для повторной проверки',
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),
@@ -440,7 +461,9 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                     ),
                   ],
                 ),
-                if (_ipInfo != null && (_ipInfo!.isp.isNotEmpty || _ipInfo!.asn.isNotEmpty)) ...[
+                if (!controller.privacyMode &&
+                    _ipInfo != null &&
+                    (_ipInfo!.isp.isNotEmpty || _ipInfo!.asn.isNotEmpty)) ...[
                   const SizedBox(height: Space.md),
                   const Hairline(),
                   const SizedBox(height: Space.sm),
@@ -621,6 +644,171 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 for (var i = 0; i < _targets.length; i++) ...[
                   if (i > 0) const Hairline(),
                   _buildProbeRow(context, _targets[i], tokens),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: Space.xl),
+          SectionLabel(AppLocale.tr('Проверка маршрута (Route Explain)', 'Route Explain')),
+          HairlineCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _routeHostCtrl,
+                        decoration: const InputDecoration(
+                          hintText: 'example.com',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: Space.sm),
+                    FilledButton.tonal(
+                      onPressed: (!isConnected || _checkingRoute)
+                          ? null
+                          : () async {
+                              setState(() => _checkingRoute = true);
+                              final res = await controller.routeExplain(_routeHostCtrl.text);
+                              if (!mounted) return;
+                              setState(() {
+                                _routeExplain = res;
+                                _checkingRoute = false;
+                              });
+                            },
+                      child: Text(_checkingRoute ? '...' : 'Проверить'),
+                    ),
+                  ],
+                ),
+                if (_routeExplain != null) ...[
+                  const SizedBox(height: Space.sm),
+                  Text(
+                    const JsonEncoder.withIndent('  ').convert(
+                      controller.privacyMode
+                          ? PrivacyMask.redactJsonValue(_routeExplain)
+                          : _routeExplain,
+                    ),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                      color: tokens.muted,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: Space.xl),
+          SectionLabel(AppLocale.tr('Аудит утечек и журнал ядра', 'Leak Audit & Flight Log')),
+          HairlineCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: Space.sm,
+                  runSpacing: Space.sm,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: (!isConnected || _checkingLeak)
+                          ? null
+                          : () async {
+                              setState(() => _checkingLeak = true);
+                              final res = await controller.runLeakAudit();
+                              if (!mounted) return;
+                              setState(() {
+                                _leakAudit = res;
+                                _checkingLeak = false;
+                              });
+                            },
+                      icon: const Icon(Icons.verified_user_outlined, size: 16),
+                      label: Text(_checkingLeak ? 'Проверка...' : 'Leak Audit'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: (!isConnected || _loadingFlight)
+                          ? null
+                          : () async {
+                              setState(() => _loadingFlight = true);
+                              final res = await controller.fetchFlightLog();
+                              if (!mounted) return;
+                              setState(() {
+                                _flightLog = res;
+                                _loadingFlight = false;
+                              });
+                            },
+                      icon: const Icon(Icons.flight_takeoff_outlined, size: 16),
+                      label: Text(_loadingFlight ? 'Загрузка...' : 'Flight Log'),
+                    ),
+                    if (_flightLog != null)
+                      OutlinedButton(
+                        onPressed: !isConnected
+                            ? null
+                            : () async {
+                                await controller.clearFlightLog();
+                                if (!mounted) return;
+                                setState(() => _flightLog = null);
+                              },
+                        child: const Text('Очистить Flight'),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final flightItems = _flightLog?['items'] is List
+                            ? _flightLog!['items'] as List
+                            : (_flightLog?['entries'] is List
+                                ? _flightLog!['entries'] as List
+                                : null);
+                        final bundle = controller.buildSupportBundle(
+                          leakAudit: _leakAudit,
+                          flightEntries: flightItems,
+                        );
+                        await Clipboard.setData(ClipboardData(text: bundle));
+                        await controller.shareText(
+                          bundle,
+                          subject: 'Tachyon Support Bundle',
+                        );
+                        if (context.mounted) {
+                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                            const SnackBar(
+                              content: Text('Обезличенный Support Bundle скопирован'),
+                            ),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.medical_information_outlined, size: 16),
+                      label: const Text('Support Bundle'),
+                    ),
+                  ],
+                ),
+                if (_leakAudit != null) ...[
+                  const SizedBox(height: Space.sm),
+                  Text(
+                    const JsonEncoder.withIndent('  ').convert(
+                      controller.privacyMode
+                          ? PrivacyMask.redactJsonValue(_leakAudit)
+                          : _leakAudit,
+                    ),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: tokens.muted,
+                    ),
+                  ),
+                ],
+                if (_flightLog != null) ...[
+                  const SizedBox(height: Space.sm),
+                  Text(
+                    const JsonEncoder.withIndent('  ').convert(
+                      controller.privacyMode
+                          ? PrivacyMask.redactJsonValue(_flightLog)
+                          : _flightLog,
+                    ),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: tokens.muted,
+                    ),
+                  ),
                 ],
               ],
             ),

@@ -9,8 +9,10 @@ import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
 import '../../app/widgets/qr_code_view.dart';
 import '../../core/app_controller.dart';
+import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
 import '../../core/models/tunnel_state.dart';
+import '../../core/services/privacy_mask.dart';
 import '../connections/connections_screen.dart';
 import '../diagnostics/diagnostics_screen.dart';
 import '../profiles/profiles_tab.dart'
@@ -158,6 +160,21 @@ class _HomeTabState extends State<HomeTab> {
                   child: Wordmark(subtitle: 'Маршрутизация и туннелирование'),
                 ),
                 IconButton(
+                  tooltip: AppLocale.tr(
+                    'Режим приватности',
+                    'Privacy Mode',
+                  ),
+                  onPressed: () =>
+                      controller.setPrivacyMode(!controller.privacyMode),
+                  icon: Icon(
+                    controller.privacyMode
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                    size: 20,
+                    color: controller.privacyMode ? tokens.accent : null,
+                  ),
+                ),
+                IconButton(
                   tooltip: 'Принять подписку с телефона по Wi-Fi (Android TV)',
                   onPressed: () => showTvReceiveDialog(context, controller),
                   icon: const Icon(Icons.tv_rounded, size: 20),
@@ -191,6 +208,71 @@ class _HomeTabState extends State<HomeTab> {
                 ),
               ],
             ),
+            if (controller.hasAppUpdate || controller.hasCoreUpdate) ...[
+              const SizedBox(height: Space.sm),
+              HairlineCard(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: Space.md,
+                  vertical: Space.sm,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.system_update_outlined,
+                      size: 18,
+                      color: tokens.accent,
+                    ),
+                    const SizedBox(width: Space.sm),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            controller.hasAppUpdate
+                                ? '${AppLocale.tr("Доступно обновление приложения", "App update available")} v${controller.latestAppVersion} (${controller.updateChannel})'
+                                : '${AppLocale.tr("Доступно обновление ядра", "Core update available")} v${controller.latestCoreVersion} (${controller.updateChannel})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            controller.hasAppUpdate
+                                ? 'v${AppController.appVersion} -> v${controller.latestAppVersion}'
+                                : 'v${controller.installedCoreVersion} -> v${controller.latestCoreVersion}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: tokens.muted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: Space.sm),
+                    FilledButton.tonal(
+                      onPressed: controller.isAnyUpdateRunning
+                          ? null
+                          : () {
+                              if (controller.hasAppUpdate) {
+                                controller.updateAppOnly();
+                              } else {
+                                controller.updateEngineOnly();
+                              }
+                            },
+                      child: Text(
+                        controller.isAnyUpdateRunning
+                            ? '${(controller.updateProgress * 100).round()}%'
+                            : AppLocale.tr('Обновить', 'Update'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: Space.xl),
             Expanded(
               child: isWideTv
@@ -649,8 +731,10 @@ class _HomeTabState extends State<HomeTab> {
     Widget? dragHandle,
   }) {
     final tokens = context.tokens;
-    final title =
-        sub.name.isNotEmpty ? sub.name : (Uri.tryParse(sub.url)?.host ?? sub.url);
+    final rawHost = Uri.tryParse(sub.url)?.host ?? sub.url;
+    final title = sub.name.isNotEmpty
+        ? sub.name
+        : (controller.privacyMode ? PrivacyMask.maskServer(rawHost) : rawHost);
 
     return HairlineCard(
       padding: const EdgeInsets.all(Space.sm),
@@ -1318,15 +1402,26 @@ class _ExitNodeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
-    final ip = controller.exitIp;
-    final cc = controller.exitFlag.trim();
+    final masked = controller.privacyMode;
+    final rawIp = controller.exitIp;
+    final ip = masked && rawIp.isNotEmpty ? PrivacyMask.maskIp(rawIp) : rawIp;
+    final cc = masked && controller.exitFlag.trim().isNotEmpty
+        ? '**'
+        : controller.exitFlag.trim();
     final refreshing = controller.refreshingExitGeo || controller.testingUrlPing;
     final ping = controller.urlTestPing;
-    final locationParts = <String>[
-      if (controller.exitCountry.isNotEmpty) controller.exitCountry,
-      if (controller.exitCity.isNotEmpty) controller.exitCity,
-      if (controller.exitIsp.isNotEmpty) controller.exitIsp,
-    ];
+    final locationParts = masked
+        ? <String>[
+            if (controller.exitCountry.isNotEmpty ||
+                controller.exitCity.isNotEmpty ||
+                controller.exitIsp.isNotEmpty)
+              AppLocale.tr('Скрыто (Приватность)', 'Hidden (Privacy Mode)'),
+          ]
+        : <String>[
+            if (controller.exitCountry.isNotEmpty) controller.exitCountry,
+            if (controller.exitCity.isNotEmpty) controller.exitCity,
+            if (controller.exitIsp.isNotEmpty) controller.exitIsp,
+          ];
 
     return HairlineCard(
       onTap: refreshing ? null : controller.refreshExitGeo,
@@ -1471,7 +1566,7 @@ class _StatusLine extends StatelessWidget {
           ),
           const SizedBox(height: Space.xs),
           Text(
-            '${tunnel.pausedWifiSsid} · маршрутизация на паузе',
+            '${AppScope.read(context).privacyMode ? PrivacyMask.maskSsid(tunnel.pausedWifiSsid) : tunnel.pausedWifiSsid} · маршрутизация на паузе',
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: tokens.muted,
                 ),
@@ -2027,7 +2122,9 @@ class _ProfileCard extends StatelessWidget {
                           : (profile.isSubscriptionBalancer
                               ? 'Узлов: ${profile.subscriptionBalancerMembers.length}'
                               : 'Пул Top-${controller.settings.balancer.pool}'))
-                      : '${profile.server}:${profile.port}',
+                      : (controller.privacyMode
+                          ? '${PrivacyMask.maskServer(profile.server)}:${profile.port}'
+                          : '${profile.server}:${profile.port}'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(

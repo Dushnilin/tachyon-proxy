@@ -8,6 +8,7 @@ import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
 import '../../core/app_controller.dart';
 import '../../core/models/runtime_config.dart';
+import '../../core/services/privacy_mask.dart';
 
 /// Экран активных и недавних сетевых соединений с быстрым созданием правил.
 class ConnectionsScreen extends StatefulWidget {
@@ -190,6 +191,8 @@ class _ConnectionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
+    final privacy = AppScope.read(context).privacyMode;
+    final displayHost = privacy ? PrivacyMask.maskServer(entry.host) : entry.host;
 
     return HairlineCard(
       padding: const EdgeInsets.symmetric(horizontal: Space.md, vertical: Space.sm),
@@ -207,7 +210,7 @@ class _ConnectionTile extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  entry.host,
+                  displayHost,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(

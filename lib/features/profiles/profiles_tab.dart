@@ -8,9 +8,11 @@ import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
 import '../../app/widgets/qr_code_view.dart';
 import '../../core/app_controller.dart';
+import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
 import '../../core/services/core_bridge.dart';
 import '../../core/services/link_parser.dart';
+import '../../core/services/privacy_mask.dart';
 import 'tv_receive_dialog.dart';
 
 /// Экран профилей: список серверов и импорт подписки.
@@ -118,6 +120,47 @@ class _ProfilesTabState extends State<ProfilesTab> {
                   if (context.mounted) {
                     await showTvReceiveDialog(context, controller);
                   }
+                case 'transfer_ticket':
+                  if (context.mounted) {
+                    await _showTransferTicketDialog(context, controller);
+                  }
+                case 'discover_router':
+                  final found = await controller.discoverLocalTachyonRouter();
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        found != null
+                            ? AppLocale.tr(
+                                'Найден роутер ${found['model'] ?? 'Tachyon'}: http://${found['lan_ip'] ?? '192.168.1.1'}:${found['panel_port'] ?? 1680}',
+                                'Found router ${found['model'] ?? 'Tachyon'}: http://${found['lan_ip'] ?? '192.168.1.1'}:${found['panel_port'] ?? 1680}',
+                              )
+                            : AppLocale.tr(
+                                'Роутер Tachyon в локальной сети (порт 1680) не найден',
+                                'No Tachyon router found on LAN (port 1680)',
+                              ),
+                      ),
+                    ),
+                  );
+                case 'warp_awg':
+                case 'warp_masque':
+                  final useMasque = action == 'warp_masque';
+                  final created = await controller.provisionWarpProfile(
+                    useMasque: useMasque,
+                  );
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          created != null
+                              ? 'Профиль создан: ${created.name}'
+                              : (controller.lastError.isNotEmpty
+                                  ? controller.lastError
+                                  : 'Не удалось зарегистрировать WARP'),
+                        ),
+                      ),
+                    );
+                  }
                 case 'clean_dead':
                   final removed = await controller.removeDeadProfiles();
                   if (context.mounted) {
@@ -190,6 +233,42 @@ class _ProfilesTabState extends State<ProfilesTab> {
                     contentPadding: EdgeInsets.zero,
                     leading: Icon(Icons.tv_rounded, size: 20),
                     title: Text('Принять на ТВ (Wi-Fi)'),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'transfer_ticket',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.qr_code_2_rounded, size: 20),
+                    title: Text(AppLocale.tr('Билет переноса (QR / URI)', 'Transfer Ticket (QR / URI)')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'discover_router',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.router_rounded, size: 20),
+                    title: Text(AppLocale.tr('Найти роутер в сети', 'Find Tachyon Router')),
+                  ),
+                ),
+                const PopupMenuItem(
+                  value: 'warp_awg',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.vpn_key_outlined, size: 20),
+                    title: Text('Создать WARP (AmneziaWG)'),
+                  ),
+                ),
+                const PopupMenuItem(
+                  value: 'warp_masque',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.security_rounded, size: 20),
+                    title: Text('Создать WARP (MASQUE)'),
                   ),
                 ),
                 if (hasDead)
@@ -723,6 +802,102 @@ class _ProfilesTabState extends State<ProfilesTab> {
         ],
       ),
     );
+  }
+
+  Future<void> _showTransferTicketDialog(
+    BuildContext context,
+    AppController controller,
+  ) async {
+    final ticketUri = controller.exportTransferTicket();
+    final importCtrl = TextEditingController();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(
+            AppLocale.tr('Билет переноса (QR / tachyon://)', 'Transfer Ticket (QR / tachyon://)'),
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (ticketUri.length <= 2200)
+                  Center(child: QrCodeView(data: ticketUri, size: 196)),
+                const SizedBox(height: Space.sm),
+                SelectableText(
+                  ticketUri,
+                  maxLines: 3,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontFamily: 'monospace',
+                    color: ctx.tokens.muted,
+                  ),
+                ),
+                const SizedBox(height: Space.md),
+                TextField(
+                  controller: importCtrl,
+                  minLines: 2,
+                  maxLines: 4,
+                  decoration: InputDecoration(
+                    labelText: AppLocale.tr(
+                      'Импорт билета (tachyon://ticket/...)',
+                      'Import ticket (tachyon://ticket/...)',
+                    ),
+                    hintText: 'tachyon://ticket/...',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton.icon(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: ticketUri));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(AppLocale.tr('Билет скопирован', 'Ticket copied')),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.copy, size: 16),
+              label: Text(AppLocale.tr('Копировать', 'Copy')),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                final raw = importCtrl.text.trim();
+                if (raw.isEmpty) return;
+                try {
+                  final added = await controller.importTransferTicket(raw);
+                  if (!ctx.mounted) return;
+                  Navigator.pop(ctx);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        AppLocale.tr(
+                          'Билет импортирован (добавлено элементов: $added)',
+                          'Transfer ticket imported ($added items)',
+                        ),
+                      ),
+                    ),
+                  );
+                } catch (e) {
+                  if (!ctx.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('$e')),
+                  );
+                }
+              },
+              icon: const Icon(Icons.download_rounded, size: 16),
+              label: Text(AppLocale.tr('Импортировать', 'Import')),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      importCtrl.dispose();
+    }
   }
 
   Future<void> _handleQrScan(
@@ -3200,7 +3375,9 @@ class _ProfileTile extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '${profile.displayMetaLine}$telSuffix',
+                  controller?.privacyMode == true
+                      ? '${PrivacyMask.maskServer(profile.server)}:${profile.port}$telSuffix'
+                      : '${profile.displayMetaLine}$telSuffix',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -4239,8 +4416,10 @@ class _CollapsibleSubCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
-    final title =
-        sub.name.isNotEmpty ? sub.name : (Uri.tryParse(sub.url)?.host ?? sub.url);
+    final rawHost = Uri.tryParse(sub.url)?.host ?? sub.url;
+    final title = sub.name.isNotEmpty
+        ? sub.name
+        : (controller.privacyMode ? PrivacyMask.maskServer(rawHost) : rawHost);
     final deadCount = profiles
         .where((p) => (controller.pingOf(p.id) ?? 0) < 0)
         .length;
@@ -4617,7 +4796,9 @@ class _CollapsibleSubCard extends StatelessWidget {
                         const SizedBox(width: Space.sm),
                         Expanded(
                           child: Text(
-                            sub.url,
+                            controller.privacyMode
+                                ? PrivacyMask.maskUrl(sub.url)
+                                : sub.url,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -6113,7 +6294,11 @@ Future<void> showNetworkListsSheet(
                                     Text(
                                       sub.name.isNotEmpty
                                           ? sub.name
-                                          : (Uri.tryParse(sub.url)?.host ?? sub.url),
+                                          : (controller.privacyMode
+                                              ? PrivacyMask.maskServer(
+                                                  Uri.tryParse(sub.url)?.host ?? sub.url,
+                                                )
+                                              : (Uri.tryParse(sub.url)?.host ?? sub.url)),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: Theme.of(ctx).textTheme.titleSmall?.copyWith(

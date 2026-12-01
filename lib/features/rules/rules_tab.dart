@@ -4,6 +4,7 @@ import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
 import '../../core/app_controller.dart';
+import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
 
 /// Экран правил: режим маршрутизации, свои правила и списки из каталога.
@@ -173,6 +174,26 @@ class _RulesTabState extends State<RulesTab> {
                       onAdd: () => _showAddCustomRuleDialog(context, controller),
                     ),
                     const SizedBox(height: Space.xl),
+                    SectionLabel(AppLocale.tr('Фильтрация рекламы', 'Ad Blocking')),
+                    HairlineCard(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Space.md,
+                        vertical: Space.xs,
+                      ),
+                      child: SwitchRow(
+                        title: AppLocale.tr(
+                          'Блокировка рекламы (AdBlock)',
+                          'Ad blocking (AdBlock)',
+                        ),
+                        subtitle: AppLocale.tr(
+                          'Использует локальный rule-set ads_hagezi_pro и базовые фильтры',
+                          'Uses local ads_hagezi_pro rule-set and fallback reject filters',
+                        ),
+                        value: controller.adBlockEnabled,
+                        onChanged: controller.setAdBlockEnabled,
+                      ),
+                    ),
+                    const SizedBox(height: Space.xl),
                     const SectionLabel('Точечно по сервисам'),
                     _ServiceRoutesSection(controller: controller),
                   ],
@@ -187,6 +208,9 @@ class _RulesTabState extends State<RulesTab> {
                   children: [
                     const SectionLabel('Настройка десинхронизации (Desync)'),
                     _DesyncModeCard(controller: controller),
+                    const SizedBox(height: Space.md),
+                    const SectionLabel('AdaptiveBrain (обучение по доменам)'),
+                    _AdaptiveDesyncCard(controller: controller),
                   ],
                 ),
               _RulesSubPage.catalog => _buildCatalogPage(
@@ -1315,6 +1339,35 @@ class _DesyncModeCard extends StatelessWidget {
               ),
             ],
           ),
+          const SizedBox(height: Space.xs),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: controller.testingDesync
+                  ? null
+                  : () async {
+                      final fooling = await controller.calibrateAutoTtl();
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            AppLocale.tr(
+                              'Калибровка Auto-TTL: выбран режим $fooling',
+                              'Auto-TTL calibration: applied $fooling',
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+              icon: const Icon(Icons.tune_rounded, size: 16),
+              label: Text(
+                AppLocale.tr(
+                  'Калибровка Auto-TTL',
+                  'Calibrate Auto-TTL',
+                ),
+              ),
+            ),
+          ),
           if (controller.desyncTestStatus.isNotEmpty) ...[
             const SizedBox(height: Space.xs),
             Text(
@@ -1349,6 +1402,166 @@ class _DesyncModeCard extends StatelessWidget {
                         fontSize: 11,
                         fontFamily: 'monospace',
                         color: item.ok ? tokens.success : tokens.faint,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Карточка инспекции и закрепления рецептов AdaptiveBrain через Clash API.
+class _AdaptiveDesyncCard extends StatefulWidget {
+  const _AdaptiveDesyncCard({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_AdaptiveDesyncCard> createState() => _AdaptiveDesyncCardState();
+}
+
+class _AdaptiveDesyncCardState extends State<_AdaptiveDesyncCard> {
+  bool _loading = false;
+  List<Map<String, dynamic>> _domains = const [];
+  final TextEditingController _domainCtrl = TextEditingController();
+  final TextEditingController _recipeCtrl = TextEditingController(text: '0');
+
+  @override
+  void dispose() {
+    _domainCtrl.dispose();
+    _recipeCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    setState(() => _loading = true);
+    final res = await widget.controller.fetchAdaptiveDesyncDomains();
+    if (!mounted) return;
+    final rawList = (res?['domains'] ?? res?['items']) is List
+        ? ((res?['domains'] ?? res?['items']) as List)
+        : const <dynamic>[];
+    final parsed = <Map<String, dynamic>>[];
+    for (final item in rawList) {
+      if (item is Map) {
+        parsed.add(Map<String, dynamic>.from(item));
+      }
+    }
+    setState(() {
+      _domains = parsed;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.tokens;
+    final active = widget.controller.tunnel.status.isActive;
+    return HairlineCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  active
+                      ? 'Обученных доменов: ${_domains.length}'
+                      : 'Запустите туннель для чтения таблицы AdaptiveBrain',
+                  style: TextStyle(fontSize: 12.5, color: tokens.muted),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Обновить домены',
+                visualDensity: VisualDensity.compact,
+                onPressed: active && !_loading ? _refresh : null,
+                icon: _loading
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 18),
+              ),
+              if (_domains.isNotEmpty)
+                TextButton(
+                  onPressed: active
+                      ? () async {
+                          await widget.controller.clearAdaptiveDesyncDomains();
+                          await _refresh();
+                        }
+                      : null,
+                  child: const Text('Сброс', style: TextStyle(fontSize: 12)),
+                ),
+            ],
+          ),
+          const SizedBox(height: Space.xs),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: _domainCtrl,
+                  decoration: const InputDecoration(
+                    hintText: 'youtube.com',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: Space.xs),
+              Expanded(
+                flex: 1,
+                child: TextField(
+                  controller: _recipeCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    hintText: 'ID',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: Space.xs),
+              FilledButton.tonal(
+                onPressed: !active
+                    ? null
+                    : () async {
+                        final domain = _domainCtrl.text.trim();
+                        final id = int.tryParse(_recipeCtrl.text.trim()) ?? 0;
+                        if (domain.isEmpty) return;
+                        await widget.controller.pinAdaptiveDesyncDomain(domain, id);
+                        await _refresh();
+                      },
+                child: const Text('Pin', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+          if (_domains.isNotEmpty) ...[
+            const SizedBox(height: Space.sm),
+            for (final item in _domains.take(15))
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        (item['domain'] ?? item['host'] ?? '').toString(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '#${item['recipe_id'] ?? item['recipe'] ?? '?'}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontFamily: 'monospace',
+                        color: tokens.accent,
                       ),
                     ),
                   ],

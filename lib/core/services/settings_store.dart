@@ -155,6 +155,11 @@ class AppSettings {
     this.balancer = const BalancerSettings(),
     this.wifiProfileId = '',
     this.cellularProfileId = '',
+    this.updateChannel = 'auto',
+    this.privacyMode = false,
+    this.language = 'ru',
+    this.adBlockEnabled = false,
+    this.autoSuppressUpstreamFakeIp = true,
   });
 
   final List<Profile> profiles;
@@ -241,6 +246,21 @@ class AppSettings {
 
   /// Профиль / список автовыбора для автоматического включения в мобильной сети (`''` = не менять).
   final String cellularProfileId;
+
+  /// Канал обновлений (`auto`, `stable`, `beta`).
+  final String updateChannel;
+
+  /// Режим приватности (маскирование IP, доменов серверов и SSID в UI/логах).
+  final bool privacyMode;
+
+  /// Язык интерфейса (`ru`, `en`).
+  final String language;
+
+  /// Локальная фильтрация рекламы через встроенные rule-set списки.
+  final bool adBlockEnabled;
+
+  /// Автоматически отключать локальный FakeIP при обнаружении FakeIP на роутере.
+  final bool autoSuppressUpstreamFakeIp;
 
   static bool isFreeSubId(String subId) =>
       subId == 'free-warp' || subId == 'free-shard';
@@ -395,6 +415,11 @@ class AppSettings {
     BalancerSettings? balancer,
     String? wifiProfileId,
     String? cellularProfileId,
+    String? updateChannel,
+    bool? privacyMode,
+    String? language,
+    bool? adBlockEnabled,
+    bool? autoSuppressUpstreamFakeIp,
   }) {
     return AppSettings(
       profiles: profiles ?? this.profiles,
@@ -429,6 +454,12 @@ class AppSettings {
       balancer: balancer ?? this.balancer,
       wifiProfileId: wifiProfileId ?? this.wifiProfileId,
       cellularProfileId: cellularProfileId ?? this.cellularProfileId,
+      updateChannel: updateChannel ?? this.updateChannel,
+      privacyMode: privacyMode ?? this.privacyMode,
+      language: language ?? this.language,
+      adBlockEnabled: adBlockEnabled ?? this.adBlockEnabled,
+      autoSuppressUpstreamFakeIp:
+          autoSuppressUpstreamFakeIp ?? this.autoSuppressUpstreamFakeIp,
     );
   }
 
@@ -466,6 +497,11 @@ class AppSettings {
         'balancer': balancer.toJson(),
         if (wifiProfileId.isNotEmpty) 'wifiProfileId': wifiProfileId,
         if (cellularProfileId.isNotEmpty) 'cellularProfileId': cellularProfileId,
+        'updateChannel': updateChannel,
+        'privacyMode': privacyMode,
+        'language': language,
+        'adBlockEnabled': adBlockEnabled,
+        'autoSuppressUpstreamFakeIp': autoSuppressUpstreamFakeIp,
       };
 
   static AppSettings fromJson(Map<String, dynamic> json) {
@@ -549,6 +585,12 @@ class AppSettings {
           : const BalancerSettings(),
       wifiProfileId: (json['wifiProfileId'] as String?) ?? '',
       cellularProfileId: (json['cellularProfileId'] as String?) ?? '',
+      updateChannel: (json['updateChannel'] as String?) ?? 'auto',
+      privacyMode: (json['privacyMode'] as bool?) ?? false,
+      language: (json['language'] as String?) ?? 'ru',
+      adBlockEnabled: (json['adBlockEnabled'] as bool?) ?? false,
+      autoSuppressUpstreamFakeIp:
+          (json['autoSuppressUpstreamFakeIp'] as bool?) ?? true,
     );
   }
 }

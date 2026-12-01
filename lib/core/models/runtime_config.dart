@@ -1930,6 +1930,78 @@ class BuiltInService {
         'fe80::/10',
       ],
     ),
+    BuiltInService(
+      id: 'twitch',
+      trsId: 'twitch',
+      title: 'Twitch',
+      subtitle: 'tachyon-lists/twitch.trs (Стримы, видеопотоки, CDN)',
+      domains: ['twitch.tv', 'ttvnw.net', 'jtvnw.net', 'twitchcdn.net'],
+      packages: ['tv.twitch.android.app'],
+    ),
+    BuiltInService(
+      id: 'tiktok',
+      trsId: 'tiktok',
+      title: 'TikTok',
+      subtitle: 'tachyon-lists/tiktok.trs (Лента, CDN видео)',
+      domains: ['tiktok.com', 'tiktokv.com', 'tiktokcdn.com', 'musical.ly', 'byteoversea.com'],
+      packages: ['com.zhiliaoapp.musically', 'com.ss.android.ugc.trill'],
+    ),
+    BuiltInService(
+      id: 'twitter',
+      trsId: 'twitter',
+      title: 'X (Twitter)',
+      subtitle: 'tachyon-lists/twitter.trs (Лента, медиа CDN)',
+      domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
+      packages: ['com.twitter.android'],
+    ),
+    BuiltInService(
+      id: 'reddit',
+      trsId: 'reddit',
+      title: 'Reddit',
+      subtitle: 'tachyon-lists/reddit.trs (Домены, медиа CDN)',
+      domains: ['reddit.com', 'redd.it', 'redditmedia.com', 'redditstatic.com'],
+      packages: ['com.reddit.frontpage'],
+    ),
+    BuiltInService(
+      id: 'streaming_west',
+      trsId: 'streaming_west',
+      title: 'Стриминг (Netflix / Spotify)',
+      subtitle: 'tachyon-lists/streaming_west.trs (Netflix, Spotify, зарубежный стриминг)',
+      domains: ['netflix.com', 'nflxvideo.net', 'nflximg.net', 'spotify.com', 'scdn.co', 'spotifycdn.com'],
+      packages: ['com.netflix.mediaclient', 'com.spotify.music'],
+    ),
+    BuiltInService(
+      id: 'games_all',
+      trsId: 'games_all',
+      title: 'Игровые сервисы',
+      subtitle: 'tachyon-lists/games_all.trs (Steam, Epic Games, Roblox, Supercell)',
+      domains: ['steampowered.com', 'steamcommunity.com', 'epicgames.com', 'roblox.com', 'rbxcdn.com', 'supercell.com'],
+      packages: ['com.valvesoftware.android.steam.community', 'com.roblox.client'],
+    ),
+    BuiltInService(
+      id: 'github',
+      trsId: 'github',
+      title: 'GitHub',
+      subtitle: 'tachyon-lists/github.trs (Репозитории, Actions, Copilot, Releases)',
+      domains: ['github.com', 'githubusercontent.com', 'githubassets.com', 'ghcr.io', 'github.io'],
+      packages: ['com.github.android'],
+    ),
+    BuiltInService(
+      id: 'claude',
+      trsId: 'claude',
+      title: 'Claude AI',
+      subtitle: 'tachyon-lists/claude.trs (Anthropic Claude API и веб-клиент)',
+      domains: ['claude.ai', 'anthropic.com'],
+      packages: ['com.anthropic.claude'],
+    ),
+    BuiltInService(
+      id: 'whatsapp',
+      trsId: 'whatsapp',
+      title: 'WhatsApp',
+      subtitle: 'tachyon-lists/whatsapp.trs (Сообщения, медиа, звонки)',
+      domains: ['whatsapp.com', 'whatsapp.net', 'wa.me'],
+      packages: ['com.whatsapp', 'com.whatsapp.w4b'],
+    ),
   ];
 }
 
@@ -3296,7 +3368,11 @@ class RuntimeConfig {
   ///
   /// Платформенные поля (`fd`, `protect_path`, путь лога) добавляет нативная
   /// обвязка после проверки — здесь их быть не должно.
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson({
+    bool suppressFakeIp = false,
+    bool adBlockEnabled = false,
+  }) {
+    final effectiveFakeIp = dns.fakeIp && !suppressFakeIp;
     final enabledSets = ruleSets.where((set) => set.enabled).toList(growable: false);
     final isAutoGroup = routingMode != RoutingMode.desync &&
         (profile.type == 'urltest' || profile.id.startsWith('auto:'));
@@ -3514,7 +3590,7 @@ class RuntimeConfig {
       'servers': [...bootstrapMemberTags, localDnsTag],
     });
 
-    if (dns.fakeIp) {
+    if (effectiveFakeIp) {
       dnsServers.add({
         'type': 'fakeip',
         'tag': 'dns-fakeip',
@@ -3570,7 +3646,7 @@ class RuntimeConfig {
         _ => 'domain_suffix',
       };
       if (key != 'ip_cidr' &&
-          (action == 'direct' || (!dns.fakeIp && action == 'desync'))) {
+          (action == 'direct' || (!effectiveFakeIp && action == 'desync'))) {
         dnsRules.add({
           key: [val],
           'action': 'route',
@@ -3599,6 +3675,43 @@ class RuntimeConfig {
     }
 
     final ruleSetDefs = <String, Map<String, dynamic>>{};
+
+    if (adBlockEnabled) {
+      final adSetTags = <String>[];
+      final adIds = <String>[
+        'ads_hagezi_pro',
+        if (Platform.isAndroid) 'android_ads_block',
+      ];
+      for (final adId in adIds) {
+        final trsPath = filesDir.isNotEmpty ? '$filesDir/lists/$adId.trs' : '';
+        if (trsPath.isNotEmpty && File(trsPath).existsSync()) {
+          ruleSetDefs[adId] = {
+            'type': 'local',
+            'tag': adId,
+            'format': 'trs',
+            'path': trsPath,
+          };
+          adSetTags.add(adId);
+        }
+      }
+      if (adSetTags.isNotEmpty) {
+        routeRules.add({
+          'rule_set': adSetTags,
+          'action': 'reject',
+        });
+      }
+      routeRules.add({
+        'domain_suffix': const [
+          'doubleclick.net',
+          'googlesyndication.com',
+          'googleadservices.com',
+          'ads.vk.com',
+          'an.yandex.ru',
+          'app-measurement.com',
+        ],
+        'action': 'reject',
+      });
+    }
 
     final activeMultiServiceIds = (isAutoGroup &&
             autoCandidates.isNotEmpty &&
@@ -3642,7 +3755,7 @@ class RuntimeConfig {
       final action = (isMultiManaged && !hasExplicitOverride)
           ? 'urltest-svc-${service.id}'
           : resolveOutbound(rawAction ?? 'proxy');
-      final useDirectDns = action == 'direct' || (!dns.fakeIp && action == 'desync');
+      final useDirectDns = action == 'direct' || (!effectiveFakeIp && action == 'desync');
 
       final servicePkgs = service.packages
           .where((pkg) => pkg.isNotEmpty && (appRoutes[pkg] ?? '').isEmpty)
@@ -3718,7 +3831,7 @@ class RuntimeConfig {
         'path': set.path,
       };
       final action = resolveOutbound(set.action.isEmpty ? 'proxy' : set.action);
-      final useDirectDns = action == 'direct' || (!dns.fakeIp && action == 'desync');
+      final useDirectDns = action == 'direct' || (!effectiveFakeIp && action == 'desync');
       if (useDirectDns) {
         // Домены прямого списка (и Desync без FakeIP) разрешаются прямым резолвером
         dnsRules.add({
@@ -3734,7 +3847,7 @@ class RuntimeConfig {
       });
     }
 
-    if (dns.fakeIp) {
+    if (effectiveFakeIp) {
       dnsRules.add({
         'query_type': ['A', 'AAAA'],
         'action': 'route',
@@ -3964,12 +4077,11 @@ class RuntimeConfig {
           'enabled': true,
           'path': cacheFilePath,
           'store_dns': true,
-          if (dns.fakeIp) 'store_fakeip': true,
+          if (effectiveFakeIp) 'store_fakeip': true,
         },
-        if (autoMemberTags.isNotEmpty && balancer.multiServiceEnabled)
-          'clash_api': {
-            'external_controller': '127.0.0.1:19090',
-          },
+        'clash_api': {
+          'external_controller': '127.0.0.1:19090',
+        },
       },
       'dns': {
         'servers': dnsServers,
@@ -4114,7 +4226,14 @@ class RuntimeConfig {
   }
 
   /// Готовая строка конфигурации для передачи в ядро.
-  String encode() => jsonEncode(toJson());
+  String encode({
+    bool suppressFakeIp = false,
+    bool adBlockEnabled = false,
+  }) =>
+      jsonEncode(toJson(
+        suppressFakeIp: suppressFakeIp,
+        adBlockEnabled: adBlockEnabled,
+      ));
 }
 
 /// Приводит uTLS-отпечатки Xray / Go (`hellochrome_120`, `chrome_120`, `hellofirefox_auto`,

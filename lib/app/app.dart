@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/app_controller.dart';
+import '../core/l10n/app_locale.dart';
 import '../features/home/home_tab.dart';
 import '../features/profiles/profiles_tab.dart';
 import '../features/rules/rules_tab.dart';
@@ -44,14 +45,16 @@ class TachyonApp extends StatelessWidget {
     return AppScope(
       controller: controller,
       child: ValueListenableBuilder<String>(
-        valueListenable: controller.themeModeNotifier,
-        child: const RootShell(),
-        builder: (context, themeMode, home) {
-          final isDark = themeMode != 'light';
-          return MaterialApp(
-            title: 'Tachyon',
-            debugShowCheckedModeBanner: false,
-            theme: isDark ? TachyonTheme.dark() : TachyonTheme.light(),
+        valueListenable: AppLocale.localeNotifier,
+        builder: (context, _, _) => ValueListenableBuilder<String>(
+          valueListenable: controller.themeModeNotifier,
+          child: const RootShell(),
+          builder: (context, themeMode, home) {
+            final isDark = themeMode != 'light';
+            return MaterialApp(
+              title: 'Tachyon',
+              debugShowCheckedModeBanner: false,
+              theme: isDark ? TachyonTheme.dark() : TachyonTheme.light(),
             shortcuts: <ShortcutActivator, Intent>{
               ...WidgetsApp.defaultShortcuts,
               // Пульт Android TV / D-pad центральная клавиша OK (KEYCODE_DPAD_CENTER / BUTTON_A / ENTER)
@@ -66,7 +69,8 @@ class TachyonApp extends StatelessWidget {
             },
             home: home,
           );
-        },
+          },
+        ),
       ),
     );
   }
@@ -197,26 +201,26 @@ class _RootShellState extends State<RootShell> with WidgetsBindingObserver {
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: (index) => setState(() => _index = index),
-        destinations: const [
+        destinations: [
           NavigationDestination(
-            icon: Icon(Icons.bolt_outlined),
-            selectedIcon: Icon(Icons.bolt_rounded),
-            label: 'Туннель',
+            icon: const Icon(Icons.bolt_outlined),
+            selectedIcon: const Icon(Icons.bolt_rounded),
+            label: AppLocale.tr('Туннель', 'Tunnel'),
           ),
           NavigationDestination(
-            icon: Icon(Icons.dns_outlined),
-            selectedIcon: Icon(Icons.dns),
-            label: 'Профили',
+            icon: const Icon(Icons.dns_outlined),
+            selectedIcon: const Icon(Icons.dns),
+            label: AppLocale.tr('Профили', 'Profiles'),
           ),
           NavigationDestination(
-            icon: Icon(Icons.rule_folder_outlined),
-            selectedIcon: Icon(Icons.rule_folder),
-            label: 'Правила',
+            icon: const Icon(Icons.rule_folder_outlined),
+            selectedIcon: const Icon(Icons.rule_folder),
+            label: AppLocale.tr('Правила', 'Rules'),
           ),
           NavigationDestination(
-            icon: Icon(Icons.tune_outlined),
-            selectedIcon: Icon(Icons.tune),
-            label: 'Настройки',
+            icon: const Icon(Icons.tune_outlined),
+            selectedIcon: const Icon(Icons.tune),
+            label: AppLocale.tr('Настройки', 'Settings'),
           ),
         ],
       ),

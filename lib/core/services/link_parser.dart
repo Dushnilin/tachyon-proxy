@@ -23,9 +23,9 @@ class LinkParser {
   const LinkParser();
 
   /// Разбирает список ссылок или многострочный конфиг.
-  List<Profile> parseMany(String content, {String subscriptionId = ''}) {
+  List<Profile> parseMany(String content, {String subscriptionId = '', int depth = 0}) {
     final trimmed = content.trim().replaceFirst('\uFEFF', '');
-    if (trimmed.isEmpty) return const [];
+    if (trimmed.isEmpty || depth > 3) return const [];
 
     // 1. Токены FPTN (fptn: / fptnb: или JSON токена FPTN)
     if (isFptnPayload(trimmed)) {
@@ -66,6 +66,11 @@ class LinkParser {
           line.startsWith('//') ||
           line.startsWith(';') ||
           line.startsWith('[')) {
+        continue;
+      }
+      final unwrapped = _unwrapWrapperPayload(line);
+      if (unwrapped != null && unwrapped != line) {
+        profiles.addAll(parseMany(unwrapped, subscriptionId: subscriptionId, depth: depth + 1));
         continue;
       }
       if (line.toLowerCase().startsWith('vpn://')) {
@@ -488,9 +493,14 @@ class LinkParser {
     return p;
   }
 
-  Profile? _parseRaw(String link, {String subscriptionId = ''}) {
+  Profile? _parseRaw(String link, {String subscriptionId = '', int depth = 0}) {
     final value = link.trim().replaceFirst('\uFEFF', '');
-    if (value.isEmpty) return null;
+    if (value.isEmpty || depth > 3) return null;
+
+    final unwrapped = _unwrapWrapperPayload(value);
+    if (unwrapped != null && unwrapped != value) {
+      return _parseRaw(unwrapped, subscriptionId: subscriptionId, depth: depth + 1);
+    }
 
     if (isFptnPayload(value)) {
       final list = _parseFptnToken(value, subscriptionId: subscriptionId);
@@ -509,6 +519,10 @@ class LinkParser {
     if (lower.startsWith('vless://')) return _parseVless(value, subscriptionId: subscriptionId);
     if (lower.startsWith('vmess://')) return _parseVmess(value, subscriptionId: subscriptionId);
     if (lower.startsWith('trojan://')) return _parseTrojan(value, subscriptionId: subscriptionId);
+    if (lower.startsWith('trojan-go://')) {
+      return _parseTrojan('trojan://${value.substring('trojan-go://'.length)}',
+          subscriptionId: subscriptionId);
+    }
     if (lower.startsWith('ss://') || lower.startsWith('shadowsocks://')) {
       return _parseShadowsocks(value, subscriptionId: subscriptionId);
     }
@@ -516,12 +530,26 @@ class LinkParser {
       return _parseHysteria2(value, subscriptionId: subscriptionId);
     }
     if (lower.startsWith('hysteria://')) return _parseHysteria1(value, subscriptionId: subscriptionId);
+    if (lower.startsWith('hy://')) {
+      return _parseHysteria1('hysteria://${value.substring('hy://'.length)}',
+          subscriptionId: subscriptionId);
+    }
     if (lower.startsWith('tuic://')) return _parseTuic(value, subscriptionId: subscriptionId);
+    if (lower.startsWith('tuic5://')) {
+      return _parseTuic('tuic://${value.substring('tuic5://'.length)}',
+          subscriptionId: subscriptionId);
+    }
     if (lower.startsWith('wg://') ||
         lower.startsWith('wireguard://') ||
         lower.startsWith('amneziawg://') ||
         lower.startsWith('awg://')) {
       return _parseWireGuardUri(value, subscriptionId: subscriptionId);
+    }
+    if (lower.startsWith('phobos://')) {
+      return _parsePhobosUri(value, subscriptionId: subscriptionId);
+    }
+    if (lower.startsWith('openvpn://') || lower.startsWith('ovpn://')) {
+      return _parseOpenVpnUri(value, subscriptionId: subscriptionId);
     }
     if (lower.startsWith('anytls://')) return _parseAnytls(value, subscriptionId: subscriptionId);
     if (lower.startsWith('naive+https://') ||
@@ -534,8 +562,13 @@ class LinkParser {
     }
     if (lower.startsWith('snell://')) return _parseSnell(value, subscriptionId: subscriptionId);
     if (lower.startsWith('shadowtls://')) return _parseShadowTls(value, subscriptionId: subscriptionId);
+    if (lower.startsWith('stls://')) {
+      return _parseShadowTls('shadowtls://${value.substring('stls://'.length)}',
+          subscriptionId: subscriptionId);
+    }
     if (lower.startsWith('socks5://') ||
         lower.startsWith('socks5h://') ||
+        lower.startsWith('socks4a://') ||
         lower.startsWith('socks4://') ||
         lower.startsWith('socks://')) {
       return _parseSocks(value, subscriptionId: subscriptionId);
@@ -1901,11 +1934,13 @@ class LinkParser {
   Profile? _parseHttpProxy(String link, {String subscriptionId = ''}) {
     final uri = Uri.tryParse(link);
     if (uri == null || uri.host.isEmpty) return null;
-    final hasPath = uri.path.isNotEmpty && uri.path != '/';
-    if (hasPath) return null;
-    if (uri.userInfo.isEmpty && !uri.hasPort) return null;
-
     final query = uri.queryParameters;
+    final hasPath = uri.path.isNotEmpty && uri.path != '/';
+    final hasProxyParams = query.keys.any(
+      (k) => const {'type', 'security', 'sni', 'insecure', 'allowInsecure', 'alpn'}.contains(k),
+    );
+    if (hasPath && uri.userInfo.isEmpty && !hasProxyParams) return null;
+    if (uri.userInfo.isEmpty && !uri.hasPort) return null;
     final server = _cleanHost(uri.host);
     final port = uri.port == 0 ? (uri.scheme == 'https' ? 443 : 8080) : uri.port;
     final (username, password) = _splitUserPass(uri.userInfo);
@@ -2825,7 +2860,10 @@ class LinkParser {
     String? decoded;
     try {
       final s = utf8.decode(bytes).trim();
-      if (s.startsWith('{') || s.startsWith('[') || looksLikeWireGuardConf(s)) {
+      if (s.startsWith('{') ||
+          s.startsWith('[') ||
+          s.contains('://') ||
+          looksLikeWireGuardConf(s)) {
         decoded = s;
       }
     } catch (_) {}
@@ -3586,6 +3624,7 @@ class LinkParser {
           attachStream(node, addr);
           out.add(node);
         }
+      case 'ss':
       case 'shadowsocks':
         final servers = settings['servers'] is List
             ? settings['servers'] as List
@@ -5304,5 +5343,152 @@ class LinkParser {
       if (bits < 0) return null;
     }
     return bits > 0 ? bits : null;
+  }
+
+  String? _unwrapWrapperPayload(String raw) {
+    final trimmed = raw.trim();
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('sub://')) {
+      final body = trimmed.substring(6).split('#').first.trim();
+      if (body.contains('://')) return body;
+      try {
+        final decoded = utf8.decode(base64.decode(_normalizeBase64(body))).trim();
+        if (decoded.isNotEmpty) return decoded;
+      } catch (_) {}
+      return null;
+    }
+
+    const wrappers = [
+      'happ://',
+      'v2raytun://',
+      'v2rayng://',
+      'clash://',
+      'clashmeta://',
+      'flclash://',
+      'sing-box://',
+      'hiddify://',
+      'streisand://',
+      'karing://',
+    ];
+    if (!wrappers.any(lower.startsWith)) return null;
+
+    final uri = Uri.tryParse(trimmed);
+    final param = uri?.queryParameters['url'] ??
+        uri?.queryParameters['config'] ??
+        uri?.queryParameters['sub'] ??
+        uri?.queryParameters['link'];
+    if (param != null && param.trim().isNotEmpty) {
+      return Uri.decodeComponent(param).trim();
+    }
+
+    final schemeStart = trimmed.indexOf('://');
+    if (schemeStart > 0) {
+      final after = trimmed.substring(schemeStart + 3);
+      var decodedAfter = after;
+      if (after.contains('%3A%2F%2F') || after.contains('%2F')) {
+        try {
+          decodedAfter = Uri.decodeComponent(after);
+        } catch (_) {}
+      }
+      final innerScheme = RegExp(
+        r'(vless|vmess|trojan|trojan-go|ss|shadowsocks|hysteria2|hy2|hysteria|hy|tuic|tuic5|wg|wireguard|amneziawg|awg|openvpn|ovpn|phobos|anytls|naive(?:\+[^:]+)?|snell|shadowtls|stls|socks5|socks5h|socks4a|socks4|socks|ssh|mtproto|tg|mieru|mierus|tewfai|masque|trusttunnel|openconnect|anyconnect|wdtt|qwdtt|csqtt|sudoku|vpn|https?)://',
+        caseSensitive: false,
+      ).firstMatch(decodedAfter);
+      if (innerScheme != null) {
+        return decodedAfter.substring(innerScheme.start).trim();
+      }
+
+      if (!lower.startsWith('happ://crypt')) {
+        final slashIdx = after.indexOf('/');
+        final candidate = (slashIdx >= 0 ? after.substring(slashIdx + 1) : after)
+            .split('#')
+            .first
+            .trim();
+        if (candidate.length >= 12) {
+          try {
+            final decoded = utf8.decode(base64.decode(_normalizeBase64(candidate))).trim();
+            if (decoded.contains('://') ||
+                decoded.startsWith('{') ||
+                decoded.contains('[Interface]')) {
+              return decoded;
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    return null;
+  }
+
+  Profile? _parsePhobosUri(String link, {String subscriptionId = ''}) {
+    final lower = link.toLowerCase();
+    if (!lower.startsWith('phobos://')) return null;
+    var body = link.substring('phobos://'.length);
+    var frag = '';
+    final hashIdx = body.indexOf('#');
+    if (hashIdx >= 0) {
+      final rawFrag = body.substring(hashIdx + 1).trim();
+      try {
+        frag = Uri.decodeComponent(rawFrag);
+      } catch (_) {
+        frag = rawFrag;
+      }
+      body = body.substring(0, hashIdx);
+    }
+    var payload = body.trim();
+    if (payload.startsWith('v1.')) {
+      payload = payload.substring(3);
+    }
+    final norm = _normalizeBase64(payload);
+    if (norm.isEmpty) return null;
+    String confText;
+    try {
+      confText = utf8.decode(base64.decode(norm)).trim();
+    } catch (_) {
+      return null;
+    }
+    final profile = _parseWireGuardConf(confText, subscriptionId: subscriptionId);
+    if (profile == null) return null;
+    if (frag.isNotEmpty) {
+      return Profile.fromJson({...profile.toJson(), 'name': frag});
+    }
+    return profile;
+  }
+
+  Profile? _parseOpenVpnUri(String link, {String subscriptionId = ''}) {
+    final uri = Uri.tryParse(link);
+    if (uri == null || uri.host.isEmpty) return null;
+    final query = uri.queryParameters;
+    final server = _cleanHost(uri.host);
+    final port = uri.port == 0 ? 1194 : uri.port;
+    final (username, password) = _splitUserPass(uri.userInfo);
+    final rawProto = (query['proto'] ?? query['network'] ?? query['net'] ?? 'udp')
+        .toLowerCase()
+        .trim();
+    final network = rawProto.startsWith('tcp') ? 'tcp' : 'udp';
+    final cipher = (query['cipher'] ?? query['data_ciphers'] ?? 'AES-256-CBC').trim();
+    final auth = (query['auth'] ?? 'SHA256').trim();
+    final mtu = _toInt(query['mtu'] ?? query['tun_mtu']);
+    final staticKey = (query['static_key'] ?? query['secret'] ?? '').trim();
+
+    return Profile(
+      id: _id('openvpn-client', '$server:$port:$username:$network'),
+      name: _name(query, uri.fragment, 'OpenVPN $server:$port'),
+      type: 'openvpn-client',
+      server: server,
+      port: port,
+      password: password.isNotEmpty ? password : staticKey,
+      transport: network,
+      subscriptionId: subscriptionId,
+      extra: {
+        'mode': staticKey.isNotEmpty ? 'static_key' : 'tls',
+        'network': network,
+        if (username.isNotEmpty) 'username': username,
+        if (password.isNotEmpty) 'password': password,
+        if (staticKey.isNotEmpty) 'static_key': staticKey,
+        'cipher': cipher,
+        'auth': auth,
+        if (mtu != null && mtu >= 576 && mtu <= 65535) 'mtu': mtu,
+      },
+    );
   }
 }

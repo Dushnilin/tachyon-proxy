@@ -10,6 +10,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var baselineUpBytes: UInt64 = 0
     private var baselineDownBytes: UInt64 = 0
     private var lastErrorMessage: String = ""
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     private var workingDirectory: URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId) {
@@ -113,6 +114,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 self.lastErrorMessage = ""
+                self.installMemoryPressureMonitor()
                 completionHandler(nil)
             }
         }
@@ -123,6 +125,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         engineQueue.async {
+            self.memoryPressureSource?.cancel()
+            self.memoryPressureSource = nil
             _ = tachyon_core_stop()
             completionHandler()
         }
@@ -148,11 +152,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 up = current.up >= baselineUpBytes ? (current.up - baselineUpBytes) : current.up
                 down = current.down >= baselineDownBytes ? (current.down - baselineDownBytes) : current.down
             }
+            var activeConnections = 0
+            if running, let connJson = Self.queryClashJson(path: "/connections", timeout: 0.25) {
+                if let list = connJson["connections"] as? [Any] {
+                    activeConnections = list.count
+                }
+                if up == 0, let uploadTotal = (connJson["uploadTotal"] as? NSNumber)?.uint64Value {
+                    up = uploadTotal
+                }
+                if down == 0, let downloadTotal = (connJson["downloadTotal"] as? NSNumber)?.uint64Value {
+                    down = downloadTotal
+                }
+            }
+            var balancers: [String: Any] = [:]
+            if running, let proxiesJson = Self.queryClashJson(path: "/proxies", timeout: 0.25),
+               let proxiesMap = proxiesJson["proxies"] as? [String: [String: Any]] {
+                for (tag, info) in proxiesMap {
+                    let pType = (info["type"] as? String ?? "").lowercased()
+                    if pType == "urltest" || pType == "selector" || pType == "fallback" || pType == "loadbalance" {
+                        var entry: [String: Any] = [
+                            "type": pType,
+                            "now": info["now"] as? String ?? "",
+                        ]
+                        if let all = info["all"] as? [String] {
+                            entry["all"] = all
+                        }
+                        if let history = info["history"] as? [[String: Any]], let last = history.last {
+                            entry["delay"] = (last["delay"] as? NSNumber)?.intValue ?? 0
+                        }
+                        balancers[tag] = entry
+                    }
+                }
+            }
             let reply: [String: Any] = [
                 "running": running,
                 "up": up,
                 "down": down,
-                "connections": 0,
+                "connections": activeConnections,
+                "balancers": balancers,
             ]
             let data = try? JSONSerialization.data(withJSONObject: reply)
             completionHandler(data)
@@ -450,6 +487,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let c = (mask >> 8) & 0xFF
         let d = mask & 0xFF
         return "\(a).\(b).\(c).\(d)"
+    }
+
+    private func installMemoryPressureMonitor() {
+        memoryPressureSource?.cancel()
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: engineQueue
+        )
+        source.setEventHandler {
+            Self.postClashTrim(timeout: 0.5)
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private static func queryClashJson(path: String, timeout: TimeInterval) -> [String: Any]? {
+        guard let url = URL(string: "http://127.0.0.1:19090\(path)") else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let sem = DispatchSemaphore(value: 0)
+        var result: [String: Any]?
+        session.dataTask(with: url) { data, _, _ in
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result = obj
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout)
+        return result
+    }
+
+    private static func postClashTrim(timeout: TimeInterval) {
+        guard let url = URL(string: "http://127.0.0.1:19090/tachyon/memory/trim") else { return }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        let session = URLSession(configuration: config)
+        session.dataTask(with: req) { _, _, _ in
+            session.finishTasksAndInvalidate()
+        }.resume()
     }
 
     private func makeError(_ message: String) -> NSError {

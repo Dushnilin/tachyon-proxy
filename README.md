@@ -23,7 +23,9 @@
 | Целевая платформа | Артефакт | Прямая ссылка (`releases/latest`) |
 |:---|:---|:---|
 | **Android (`64-bit ARM`, основной)** | `tachyon-proxy-arm64-v8a.apk` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-arm64-v8a.apk` |
-| **iOS / iPadOS 15.0+ (`arm64`)** | `tachyon-proxy-ios.ipa` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa` |
+| **iOS / iPadOS 15–27 (`arm64`)** | `tachyon-proxy-ios.ipa` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa` |
+| **Установщик iOS (Windows / macOS / Linux)** | `tachyon-ios-installer-*` | [`docs/IOS_INSTALL.md`](docs/IOS_INSTALL.md) · [`releases/latest`](https://github.com/Dushnilin/tachyon-proxy/releases/tag/latest) |
+| **Источник для Feather / SideStore** | `apps.json` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/apps.json` |
 | **Android TV / Google TV (`Leanback`)** | `tachyon-proxy-android-tv.apk` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-android-tv.apk` |
 | **Android (`32-bit ARM`, ТВ-боксы)** | `tachyon-proxy-armeabi-v7a.apk` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-armeabi-v7a.apk` |
 | **Android (`x86_64`, ChromeOS / WSA)** | `tachyon-proxy-x86_64.apk` | `https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-x86_64.apk` |
@@ -35,11 +37,12 @@
 
 <br>
 
-**Установка на iOS / iPadOS (`tachyon-proxy-ios.ipa`):**
+**Установка на iOS / iPadOS 15–27 (`tachyon-proxy-ios.ipa`, без джейлбрейка):**
+- Подробная пошаговая инструкция: **[`docs/IOS_INSTALL.md`](docs/IOS_INSTALL.md)**.
 - Пакет содержит основное приложение `Runner.app` и сетевое расширение `PacketTunnelExtension.appex` (`NEPacketTunnelProvider`), скомпилированные со статическим фреймворком `TachyonCore.xcframework`.
-- В бинарные файлы предпрошиты права `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`) и `com.apple.security.application-groups` (`group.app.tachyon.proxy`).
-- При установке через **TrollStore** используются вшитые ad-hoc права без переподписи.
-- При подписи через **SideStore**, **AltStore**, **Sideloadly**, **ESign** или **Feather** расширение автоматически переключается на передачу конфигурации, профилей и скачанных списков `.trs` через `NETunnelProviderProtocol.providerConfiguration` и IPC-сообщения `sendProviderMessage`, поэтому туннель работает даже без платного контейнера `App Group`.
+- Для установки с ПК (Windows / macOS / Linux) подготовлен универсальный установщик `tachyon-ios-installer` в фирменном интерфейсе Tachyon: он работает с любыми `.ipa` файлами (инспектор `Info.plist` и расширений `PlugIns`, смена `Bundle ID` и имени, `File Sharing`, менеджер сертификатов и управление приложениями на устройстве) и содержит быстрый пресет установки актуального `tachyon-proxy-ios.ipa`.
+- Для работы системного туннеля сертификат и профиль должны содержать право `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`). Право `App Group` (`group.app.tachyon.proxy`) необязательно: при его отсутствии клиент автоматически передаёт конфигурацию и списки `.trs` через `providerConfiguration` и IPC-сообщения `sendProviderMessage`.
+- Для обновления прямо с устройства в релизах публикуется источник [`apps.json`](https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/apps.json) (подходит для Feather, ESign, SideStore), а на совместимых устройствах с **TrollStore** работают вшитые ad-hoc права без переподписи.
 
 **Установка на Android TV и медиаприставки (`tachyon-proxy-android-tv.apk`):**
 - Отдельный пакет с `Leanback`-баннером для главного экрана Android TV / Google TV и поддержкой `arm64-v8a` + `armeabi-v7a`.

@@ -800,8 +800,8 @@ class _SettingsTabState extends State<SettingsTab> {
                                   ),
                                   Text(
                                     controller.hasAppUpdate
-                                        ? 'v${AppController.appVersion} → доступно v${controller.latestAppVersion}'
-                                        : 'Версия v${AppController.appVersion}',
+                                        ? 'v${controller.installedAppVersion} → доступно v${controller.latestAppVersion}'
+                                        : 'Версия v${controller.installedAppVersion}',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(

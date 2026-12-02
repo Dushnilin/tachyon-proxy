@@ -240,7 +240,7 @@ class _HomeTabState extends State<HomeTab> {
                           ),
                           Text(
                             controller.hasAppUpdate
-                                ? 'v${AppController.appVersion} -> v${controller.latestAppVersion}'
+                                ? 'v${controller.installedAppVersion} -> v${controller.latestAppVersion}'
                                 : 'v${controller.installedCoreVersion} -> v${controller.latestCoreVersion}',
                             style: TextStyle(
                               fontSize: 11,

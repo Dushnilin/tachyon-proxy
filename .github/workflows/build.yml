@@ -7,6 +7,7 @@ on:
       - 'README.md'
       - 'CHANGELOG.md'
       - 'assets/readme/**'
+      - 'docs/**'
   pull_request:
     branches: [main]
   schedule:
@@ -254,10 +255,13 @@ jobs:
           name: tachyon-proxy-ios
           path: dist
 
-      - name: Generate version.json and SHA256SUMS.txt
+      - name: Generate version.json, apps.json and SHA256SUMS.txt
         run: |
           core_ver="${{ needs.check-core.outputs.latest_core }}"
           app_ver="${{ needs.check-core.outputs.app_ver }}"
+          ipa_size=$(stat -c%s dist/tachyon-proxy-ios.ipa 2>/dev/null || wc -c < dist/tachyon-proxy-ios.ipa | tr -d ' ')
+          release_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
           cat > dist/version.json <<EOF
           {
             "app_version": "${app_ver}",
@@ -268,13 +272,65 @@ jobs:
             "apk_x86_64": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-x86_64.apk",
             "apk_android_tv": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-android-tv.apk",
             "ipa_ios": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa",
+            "apps_json": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/apps.json",
+            "ios_installer_windows": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-ios-installer-windows-x86_64.exe",
+            "ios_installer_macos": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-ios-installer-macos-arm64",
+            "ios_installer_linux": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-ios-installer-linux-x86_64",
             "so_arm64": "https://github.com/Dushnilin/tachyon-core/releases/latest/download/libtachyon-arm64-v8a.so",
             "so_armv7": "https://github.com/Dushnilin/tachyon-core/releases/latest/download/libtachyon-armeabi-v7a.so",
             "so_x86_64": "https://github.com/Dushnilin/tachyon-core/releases/latest/download/libtachyon-x86_64.so"
           }
           EOF
 
-          (cd dist && sha256sum *.apk *.ipa version.json > SHA256SUMS.txt)
+          jq -n \
+            --arg app_ver "$app_ver" \
+            --arg core_ver "$core_ver" \
+            --arg release_date "$release_date" \
+            --argjson ipa_size "$ipa_size" \
+            '{
+              name: "Tachyon Proxy",
+              identifier: "app.tachyon.source",
+              subtitle: "Клиент маршрутизации, туннелирования и адаптивной доставки трафика",
+              sourceURL: "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/apps.json",
+              apps: [
+                {
+                  name: "Tachyon Proxy",
+                  bundleIdentifier: "app.tachyon.tachyonProxy",
+                  developerName: "Tachyon",
+                  subtitle: "Маршрутизация и туннелирование трафика на базе tachyon-core",
+                  localizedDescription: "Кроссплатформенный клиент с поддержкой VLESS (REALITY/uTLS), Trojan, Shadowsocks, VMess, Hysteria2, TUIC v5, WireGuard и локальной адаптивной сегментации пакетов. Для работы системного туннеля требуется сертификат с правом NetworkExtension.",
+                  version: $app_ver,
+                  versionDate: $release_date,
+                  versionDescription: ("Tachyon Proxy v" + $app_ver + " (tachyon-core v" + $core_ver + ")"),
+                  downloadURL: "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa",
+                  size: $ipa_size,
+                  minOSVersion: "15.0",
+                  versions: [
+                    {
+                      version: $app_ver,
+                      date: $release_date,
+                      localizedDescription: ("Tachyon Proxy v" + $app_ver + " (tachyon-core v" + $core_ver + ")"),
+                      downloadURL: "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa",
+                      size: $ipa_size,
+                      minOSVersion: "15.0"
+                    }
+                  ],
+                  appPermissions: {
+                    entitlements: [
+                      "com.apple.developer.networking.networkextension",
+                      "com.apple.security.application-groups"
+                    ],
+                    privacy: {
+                      NSCameraUsageDescription: "Камера используется для сканирования QR-кодов профилей и подписок",
+                      NSLocalNetworkUsageDescription: "Локальная сеть используется для приёма подписок по Wi-Fi и работы локального прокси",
+                      NSPhotoLibraryUsageDescription: "Галерея используется для чтения QR-кодов из сохранённых изображений"
+                    }
+                  }
+                }
+              ]
+            }' > dist/apps.json
+
+          (cd dist && sha256sum *.apk *.ipa version.json apps.json > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
           notes=""
@@ -306,7 +362,8 @@ jobs:
           | Платформа | Файл | Назначение |
           |:---|:---|:---|
           | Android (\`arm64-v8a\`) | \`tachyon-proxy-arm64-v8a.apk\` | Основная сборка для смартфонов и планшетов Android 7.0+ |
-          | iOS / iPadOS 15.0+ (\`arm64\`) | \`tachyon-proxy-ios.ipa\` | Сборка с \`NEPacketTunnelProvider\` (TrollStore / SideStore / AltStore / ESign / Feather) |
+          | iOS / iPadOS 15.0+ (\`arm64\`) | \`tachyon-proxy-ios.ipa\` | Сборка с \`NEPacketTunnelProvider\` (установка через \`tachyon-ios-installer\`, Feather, ESign, TrollStore) |
+          | Источник обновлений iOS | \`apps.json\` | Манифест источника для Feather / SideStore / AltStore |
           | Android TV / Google TV | \`tachyon-proxy-android-tv.apk\` | Сборка для телевизоров и ТВ-приставок (\`Leanback\`, управление с пульта) |
           | Android (\`armeabi-v7a\`) | \`tachyon-proxy-armeabi-v7a.apk\` | Сборка для 32-битных ARM-устройств |
           | Android (\`x86_64\`) | \`tachyon-proxy-x86_64.apk\` | Сборка для эмуляторов, WSA и ChromeOS |

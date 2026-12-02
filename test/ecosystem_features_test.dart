@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tachyon_proxy/core/app_controller.dart';
@@ -20,6 +21,15 @@ Profile _sampleProfile() => const Profile(
     );
 
 void main() {
+  group('AppController.appVersion', () {
+    test('matches version in pubspec.yaml', () {
+      final pubspec = File('pubspec.yaml').readAsStringSync();
+      final match = RegExp(r'^version:\s*([^\s+]+)', multiLine: true).firstMatch(pubspec);
+      expect(match, isNotNull);
+      expect(AppController.appVersion, match!.group(1));
+    });
+  });
+
   group('AppController.compareSemver', () {
     test('handles prerelease precedence alpha < beta < rc < stable', () {
       expect(AppController.compareSemver('0.2.0-alpha.1', '0.2.0-beta.1'), lessThan(0));

@@ -425,6 +425,15 @@ class CoreBridge {
     }
   }
 
+  /// Версия установленного приложения (`versionName` на Android / `CFBundleShortVersionString` на iOS).
+  Future<String> appVersion() async {
+    try {
+      return (await _channel.invokeMethod<String>('appVersion'))?.trim() ?? '';
+    } on PlatformException {
+      return '';
+    }
+  }
+
   /// Горячая установка скачанного `libtachyon.so` с перезапуском процесса (либо `"requires_apk"`).
   Future<String> installEngineSo(String path) async {
     try {

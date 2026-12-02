@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0]
+
+### Изменения и исправления
+- **Определение версии установленного приложения (`MainActivity`, `AppDelegate`, `CoreBridge`, `AppController`, `HomeTab`, `SettingsTab`)**: добавлен нативный метод `appVersion` (`PackageManager.getPackageInfo` на Android и `CFBundleShortVersionString` на iOS) и геттер `installedAppVersion`, устранено отображение устаревшей версии после обновления пакета и повторное предложение уже установленного релиза; добавлен unit-тест синхронизации `AppController.appVersion` с `pubspec.yaml`, а iOS-загрузчик подписок переведён на динамическую версию в `User-Agent`.
+- **Публикация и документация для iOS (`build.yml`, `README.md`, `docs/IOS_INSTALL.md`)**: в конвейер релиза добавлена генерация манифеста `apps.json` (для Feather, SideStore, AltStore и ESign) и ссылок на установщик `tachyon-ios-installer` в `version.json`, добавлено руководство по установке на iOS / iPadOS 15–27.
+
 ## [0.1.9]
 
 ### Изменения и исправления

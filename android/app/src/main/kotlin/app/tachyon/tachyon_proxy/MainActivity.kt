@@ -361,6 +361,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "forceResumeFromWifi" -> handleForceResumeFromWifi(result)
                     "filesDir" -> result.success(filesDir.absolutePath)
                     "deviceAbi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+                    "appVersion" -> result.success(installedAppVersionName())
                     "installEngineSo" -> handleInstallEngineSo(call, result)
                     "installApk" -> handleInstallApk(call, result)
                     "consumeLaunchLink" -> {
@@ -1058,6 +1059,18 @@ class MainActivity : FlutterFragmentActivity() {
     /** Экранирует текст ошибки для вставки в JSON. */
     private fun escape(value: String?): String =
         (value ?: "ошибка").replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+
+    /** Возвращает versionName установленного пакета без префикса `v` и build-суффикса `+N`. */
+    private fun installedAppVersionName(): String = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        val raw = info.versionName?.trim().orEmpty()
+        raw.substringBefore('+').removePrefix("v").trim()
+    }.getOrDefault("")
 
     companion object {
         private const val CHANNEL_VPN = "app.tachyon.proxy/vpn"

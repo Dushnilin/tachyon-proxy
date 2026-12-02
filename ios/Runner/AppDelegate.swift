@@ -204,6 +204,9 @@ import UniformTypeIdentifiers
         case "deviceAbi":
             result("ios-arm64")
 
+        case "appVersion":
+            result(tachyonInstalledAppVersion())
+
         case "networkInfo":
             result(currentNetworkType)
 
@@ -1072,6 +1075,18 @@ private final class SubscriptionRedirectSanitizer: NSObject, URLSessionTaskDeleg
     }
 }
 
+private func tachyonInstalledAppVersion() -> String {
+    let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let withoutBuild = raw.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        .first
+        .map(String.init) ?? raw
+    if withoutBuild.hasPrefix("v") || withoutBuild.hasPrefix("V") {
+        return String(withoutBuild.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return withoutBuild.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 private func performIosSubscriptionFetch(
     urlStr: String,
     customUa: String,
@@ -1084,12 +1099,14 @@ private func performIosSubscriptionFetch(
         result("{\"ok\":false,\"error\":\"Некорректный URL подписки\"}")
         return
     }
+    let appVer = tachyonInstalledAppVersion()
+    let uaVer = appVer.isEmpty ? "0.2.0" : appVer
     let userAgents: [String] = {
         var list: [String] = []
         let c = customUa.trimmingCharacters(in: .whitespacesAndNewlines)
         if !c.isEmpty { list.append(c) }
         list.append(contentsOf: [
-            "Tachyon/0.1.9 (iOS; compatible; sing-box 1.14.3; HiddifyNext)",
+            "Tachyon/\(uaVer) (iOS; compatible; sing-box 1.14.3; HiddifyNext)",
             "Happ/4.6.2",
             "v2rayNG/1.9.34",
             "ClashMetaForAndroid/2.11.2.Meta",

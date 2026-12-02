@@ -149,9 +149,10 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.1.8';
+  static const String appVersion = '0.2.0';
   static const String minRequiredCoreVersion = '0.3.9';
   static const int maxCompatibleCoreMajor = 0;
+  String _installedAppVersion = '';
   bool _checkingUpdates = false;
   bool _updatingEngine = false;
   bool _updatingApp = false;
@@ -234,6 +235,8 @@ class AppController extends ChangeNotifier {
   bool get isAnyUpdateRunning => _updatingEngine || _updatingApp || _updatingLists;
   double get updateProgress => _updateProgress;
   String get updateStatusText => _updateStatusText;
+  String get installedAppVersion =>
+      _installedAppVersion.isNotEmpty ? _installedAppVersion : appVersion;
   String get installedCoreVersion => _installedCoreVersion;
   String get latestCoreVersion => _latestCoreVersion;
   String get latestAppVersion => _latestAppVersion;
@@ -244,7 +247,13 @@ class AppController extends ChangeNotifier {
       _compareSemver(_latestCoreVersion, _installedCoreVersion) > 0;
   bool get hasAppUpdate =>
       _latestAppVersion.isNotEmpty &&
-      _compareSemver(_latestAppVersion, appVersion) > 0;
+      _compareSemver(_latestAppVersion, installedAppVersion) > 0;
+
+  static String _normalizeAppVersion(String raw) {
+    final trimmed = raw.trim().replaceFirst(RegExp(r'^[vV]'), '');
+    final plusIdx = trimmed.indexOf('+');
+    return (plusIdx >= 0 ? trimmed.substring(0, plusIdx) : trimmed).trim();
+  }
 
   int? pingOf(String id) => _pings[id];
   BalancerNodeTelemetry? balancerTelemetryOf(String id) => _nodeTelemetry[id];
@@ -321,6 +330,12 @@ class AppController extends ChangeNotifier {
     _tunnel = _withServer(native);
     try {
       filesDirPath = await bridge.filesDir();
+    } catch (_) {}
+    try {
+      final nativeAppVer = _normalizeAppVersion(await bridge.appVersion());
+      if (nativeAppVer.isNotEmpty) {
+        _installedAppVersion = nativeAppVer;
+      }
     } catch (_) {}
     _loading = false;
 
@@ -1609,7 +1624,7 @@ class AppController extends ChangeNotifier {
 
       final targetLower = sub.url.trim().toLowerCase();
       final baseUserAgents = [
-        'Tachyon/$appVersion (Android; compatible; sing-box 1.14.3; HiddifyNext)',
+        'Tachyon/$installedAppVersion (Android; compatible; sing-box 1.14.3; HiddifyNext)',
         'Happ/4.6.2',
         'HiddifyNext/2.5.7 (android) like ClashMeta v2ray',
         'v2rayNG/1.9.34 (Linux; Android)',
@@ -5181,7 +5196,7 @@ class AppController extends ChangeNotifier {
         var curr = url;
         for (var hop = 0; hop < 6; hop++) {
           final req = await client.getUrl(Uri.parse(curr)).timeout(timeout);
-          req.headers.set('User-Agent', 'TachyonProxy/$appVersion');
+          req.headers.set('User-Agent', 'TachyonProxy/$installedAppVersion');
           headers.forEach(req.headers.set);
           req.followRedirects = false;
           final resp = await req.close().timeout(timeout);
@@ -5247,6 +5262,12 @@ class AppController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      if (_installedAppVersion.isEmpty) {
+        final nativeAppVer = _normalizeAppVersion(await bridge.appVersion());
+        if (nativeAppVer.isNotEmpty) {
+          _installedAppVersion = nativeAppVer;
+        }
+      }
       final currCore = await bridge.coreVersion();
       _installedCoreVersion = currCore.replaceFirst(RegExp(r'^v'), '').trim();
       final abi = await bridge.deviceAbi();
@@ -5256,11 +5277,12 @@ class AppController extends ChangeNotifier {
         _ => 'arm64-v8a',
       };
       final chan = _settings.updateChannel;
-      final includeBetaApp =
-          chan == 'beta' || (chan == 'auto' && _isPrerelease(appVersion));
+      final includeBetaApp = chan == 'beta' ||
+          (chan == 'auto' && _isPrerelease(installedAppVersion));
       final includeBetaCore = chan == 'beta' ||
           (chan == 'auto' &&
-              (_isPrerelease(appVersion) || _isPrerelease(_installedCoreVersion)));
+              (_isPrerelease(installedAppVersion) ||
+                  _isPrerelease(_installedCoreVersion)));
 
       // 1. Проверяем последний релиз ядра Dushnilin/tachyon-core с учётом канала
       final coreUrl = includeBetaCore
@@ -5375,7 +5397,7 @@ class AppController extends ChangeNotifier {
         }
       }
 
-      if (_latestAppVersion.isEmpty) _latestAppVersion = appVersion;
+      if (_latestAppVersion.isEmpty) _latestAppVersion = installedAppVersion;
       if (_latestCoreVersion.isEmpty) _latestCoreVersion = _installedCoreVersion;
 
       if (hasCoreUpdate || hasAppUpdate) {
@@ -5383,7 +5405,7 @@ class AppController extends ChangeNotifier {
             'Доступно обновление ($chan): Приложение v$_latestAppVersion · Ядро v$_latestCoreVersion';
       } else {
         _updateStatusText =
-            'Установлены актуальные версии ($chan): Приложение v$appVersion · Ядро v$_installedCoreVersion';
+            'Установлены актуальные версии ($chan): Приложение v$installedAppVersion · Ядро v$_installedCoreVersion';
       }
     } catch (e) {
       _updateStatusText = 'Не удалось проверить обновления: $e';
@@ -5522,7 +5544,7 @@ class AppController extends ChangeNotifier {
           final req = await client
               .getUrl(Uri.parse(currUrl))
               .timeout(const Duration(seconds: 15));
-          req.headers.set('User-Agent', 'TachyonProxy/$appVersion');
+          req.headers.set('User-Agent', 'TachyonProxy/$installedAppVersion');
           req.headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
           req.headers.set('Pragma', 'no-cache');
           req.followRedirects = false;
@@ -5670,7 +5692,7 @@ class AppController extends ChangeNotifier {
     if (_latestCoreVersion.isNotEmpty &&
         _compareSemver(_latestCoreVersion, minRequiredCoreVersion) < 0) {
       _updateStatusText =
-          'Для приложения v$appVersion требуется ядро tachyon-core v$minRequiredCoreVersion или новее (на сервере: v$_latestCoreVersion)';
+          'Для приложения v$installedAppVersion требуется ядро tachyon-core v$minRequiredCoreVersion или новее (на сервере: v$_latestCoreVersion)';
       notifyListeners();
       return;
     }
@@ -5682,9 +5704,9 @@ class AppController extends ChangeNotifier {
       return;
     }
     if (_latestCoreMinAppVersion.isNotEmpty &&
-        _compareSemver(appVersion, _latestCoreMinAppVersion) < 0) {
+        _compareSemver(installedAppVersion, _latestCoreMinAppVersion) < 0) {
       _updateStatusText =
-          'Ядро v$_latestCoreVersion требует приложение v$_latestCoreMinAppVersion или новее (сейчас v$appVersion)';
+          'Ядро v$_latestCoreVersion требует приложение v$_latestCoreMinAppVersion или новее (сейчас v$installedAppVersion)';
       notifyListeners();
       return;
     }
@@ -6077,7 +6099,7 @@ class AppController extends ChangeNotifier {
     List<dynamic>? flightEntries,
   }) =>
       SupportBundleBuilder.buildJson(
-        appVersion: appVersion,
+        appVersion: installedAppVersion,
         coreVersion: _installedCoreVersion,
         abi: Platform.isIOS ? 'ios-arm64' : Platform.operatingSystem,
         settingsJson: _settings.toJson(),

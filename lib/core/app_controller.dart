@@ -149,7 +149,7 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.2.0';
+  static const String appVersion = '0.2.1';
   static const String minRequiredCoreVersion = '0.3.9';
   static const int maxCompatibleCoreMajor = 0;
   String _installedAppVersion = '';

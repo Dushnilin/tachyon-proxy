@@ -15,7 +15,8 @@ name = "tachyon"
 crate-type = ["cdylib"]
 
 [features]
-default = ["full"]
+default = ["client"]
+client = ["core-config/full", "core-runtime/client"]
 full = ["core-config/full", "core-runtime/full"]
 
 [dependencies]

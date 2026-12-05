@@ -936,6 +936,10 @@ class _ProfilesTabState extends State<ProfilesTab> {
     final clipLower = clipText.toLowerCase();
     if (clipText.isNotEmpty &&
         (clipLower.startsWith('http') ||
+            clipLower.startsWith('happ://') ||
+            clipLower.startsWith('v2raytun://') ||
+            clipLower.startsWith('incy://') ||
+            clipLower.startsWith('sub://') ||
             clipLower.startsWith('vless://') ||
             clipLower.startsWith('trojan://') ||
             clipLower.startsWith('ss://') ||
@@ -5617,7 +5621,8 @@ Future<void> showBalancerSettingsSheet(
                                         urlCtrl.dispose();
                                         if (saved != null &&
                                             (saved.startsWith('http://') ||
-                                                saved.startsWith('https://'))) {
+                                                saved.startsWith('https://') ||
+                                                AppController.isEncryptedSubscriptionLink(saved))) {
                                           updateBalancer(current.copyWith(url: saved));
                                         }
                                       },
@@ -5996,7 +6001,9 @@ String _resolveProfileTargetLabel(AppController controller, String id) {
       if (s.id == subId) {
         final name = s.name.isNotEmpty
             ? s.name
-            : (Uri.tryParse(s.url)?.host ?? 'подписка');
+            : (AppController.isEncryptedSubscriptionLink(s.url)
+                ? 'Зашифрованная подписка'
+                : (Uri.tryParse(s.url)?.host ?? 'подписка'));
         return 'Автовыбор ($name)';
       }
     }

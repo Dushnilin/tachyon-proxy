@@ -149,7 +149,31 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.2.1';
+  static const String appVersion = '0.2.2';
+
+  /// Возвращает `true`, если строка является поддерживаемой зашифрованной ссылкой подписки.
+  static bool isEncryptedSubscriptionLink(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.contains('\n') || trimmed.contains('\r')) {
+      return false;
+    }
+    final lower = trimmed.toLowerCase();
+    const prefixes = [
+      'happ://crypt5/',
+      'happ://crypt4/',
+      'happ://crypt3/',
+      'happ://crypt2/',
+      'happ://crypt/',
+      'crypt5/',
+      'crypt4/',
+      'crypt3/',
+      'crypt2/',
+      'crypt/',
+      'v2raytun://crypt/',
+      'incy://crypt1/',
+    ];
+    return prefixes.any(lower.startsWith);
+  }
   static const String minRequiredCoreVersion = '0.3.9';
   static const int maxCompatibleCoreMajor = 0;
   String _installedAppVersion = '';
@@ -957,13 +981,18 @@ class AppController extends ChangeNotifier {
       ).hasMatch(payload);
       if (!hasDirectProxyScheme) {
         final deepMatch = RegExp(
-          r'(v2raytun|happ|hiddify|sing-box|clash|v2rayng|streisand|karing|flclash|sub|tachyon)://[^\s"<>]+',
+          r'(v2raytun|happ|incy|hiddify|sing-box|clash|v2rayng|streisand|karing|flclash|sub|tachyon)://[^\s"<>]+',
           caseSensitive: false,
         ).firstMatch(payload);
         if (deepMatch != null) {
-          final inner = _unwrapSubscriptionDeepLink(deepMatch.group(0)!);
-          if (inner != null && inner.isNotEmpty) {
-            payload = inner;
+          final matched = deepMatch.group(0)!;
+          if (isEncryptedSubscriptionLink(matched)) {
+            payload = matched;
+          } else {
+            final inner = _unwrapSubscriptionDeepLink(matched);
+            if (inner != null && inner.isNotEmpty) {
+              payload = inner;
+            }
           }
         } else {
           final httpMatch = RegExp(
@@ -977,11 +1006,14 @@ class AppController extends ChangeNotifier {
       }
     }
 
-    // http(s)-ссылка на подписку (не одиночный http://user:pass@host:port прокси)
-    if ((payload.startsWith('http://') || payload.startsWith('https://')) &&
+    // http(s) или зашифрованная ссылка на подписку (не одиночный http://user:pass@host:port прокси)
+    if ((payload.startsWith('http://') ||
+            payload.startsWith('https://') ||
+            isEncryptedSubscriptionLink(payload)) &&
         !payload.contains('\n')) {
       final uri = Uri.tryParse(payload);
-      final isDirectHttpProxy = uri != null &&
+      final isDirectHttpProxy = (payload.startsWith('http://') || payload.startsWith('https://')) &&
+          uri != null &&
           uri.userInfo.isNotEmpty &&
           (uri.path.isEmpty || uri.path == '/') &&
           uri.query.isEmpty;
@@ -1373,8 +1405,10 @@ class AppController extends ChangeNotifier {
     if (unwrapped != null && unwrapped.isNotEmpty) {
       clean = unwrapped;
     }
-    if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
-      _lastError = 'подписка должна быть http(s)-ссылкой';
+    if (!clean.startsWith('http://') &&
+        !clean.startsWith('https://') &&
+        !isEncryptedSubscriptionLink(clean)) {
+      _lastError = 'подписка должна быть http(s) или зашифрованной ссылкой';
       notifyListeners();
       return;
     }
@@ -1652,6 +1686,8 @@ class AppController extends ChangeNotifier {
       var gotHtml = false;
       var targetSubUrl = sub.url.trim();
       Map<String, dynamic>? nativeUserInfo;
+      String? nativeProfileTitle;
+      String? nativeSupportUrl;
       Map<String, dynamic>? nativeRes;
       String? nativeParseErr;
       String? lastHttpErr;
@@ -1683,6 +1719,10 @@ class AppController extends ChangeNotifier {
           if (nativeRes!['user_info'] is Map) {
             nativeUserInfo = Map<String, dynamic>.from(nativeRes!['user_info'] as Map);
           }
+          final titleRaw = nativeRes!['profile_title']?.toString().trim() ?? '';
+          if (titleRaw.isNotEmpty) nativeProfileTitle = titleRaw;
+          final supportRaw = (nativeRes!['support_url'] ?? nativeRes!['web_page_url'])?.toString().trim() ?? '';
+          if (supportRaw.isNotEmpty) nativeSupportUrl = supportRaw;
         } else if (nativeRes != null &&
             nativeRes!['ok'] == true &&
             nativeRes!['body'] is String &&
@@ -1695,6 +1735,10 @@ class AppController extends ChangeNotifier {
           if (nativeRes!['user_info'] is Map) {
             nativeUserInfo = Map<String, dynamic>.from(nativeRes!['user_info'] as Map);
           }
+          final titleRaw = nativeRes!['profile_title']?.toString().trim() ?? '';
+          if (titleRaw.isNotEmpty) nativeProfileTitle = titleRaw;
+          final supportRaw = (nativeRes!['support_url'] ?? nativeRes!['web_page_url'])?.toString().trim() ?? '';
+          if (supportRaw.isNotEmpty) nativeSupportUrl = supportRaw;
         } else if (nativeRes?['error'] != null) {
           debugPrint('[tachyon-sub] native fetch error ($subId): ${nativeRes!['error']}');
         }
@@ -1948,27 +1992,32 @@ class AppController extends ChangeNotifier {
         }
       }
 
-      // При активном VPN-туннеле приложение исключено из TUN (addDisallowedApplication),
-      // поэтому сначала загружаем подписку ЧЕРЕЗ локальный прокси ядра (127.0.0.1:2080),
-      // чтобы обновление работало даже при сетевых ограничениях оператора (белых списках),
-      // не разрывая текущее соединение.
-      final waitMs = (_tunnel.status.isActive || _tunnel.status == VpnStatus.connecting)
-          ? 1200
-          : 220;
-      final proxyReady = _tunnel.status.isActive ||
-          await _waitForLocalProxyReady(timeout: Duration(milliseconds: waitMs));
-      if (proxyReady) {
-        await tryHttpCascade(viaProxy: true);
-        if (fresh.isEmpty) {
-          await tryNativeFetch();
-        }
-        if (fresh.isEmpty) {
-          await tryHttpCascade(viaProxy: false);
-        }
-      } else {
+      final isEncryptedSub = isEncryptedSubscriptionLink(targetSubUrl);
+      if (isEncryptedSub) {
         await tryNativeFetch();
-        if (fresh.isEmpty) {
-          await tryHttpCascade(viaProxy: false);
+      } else {
+        // При активном VPN-туннеле приложение исключено из TUN (addDisallowedApplication),
+        // поэтому сначала загружаем подписку ЧЕРЕЗ локальный прокси ядра (127.0.0.1:2080),
+        // чтобы обновление работало даже при сетевых ограничениях оператора (белых списках),
+        // не разрывая текущее соединение.
+        final waitMs = (_tunnel.status.isActive || _tunnel.status == VpnStatus.connecting)
+            ? 1200
+            : 220;
+        final proxyReady = _tunnel.status.isActive ||
+            await _waitForLocalProxyReady(timeout: Duration(milliseconds: waitMs));
+        if (proxyReady) {
+          await tryHttpCascade(viaProxy: true);
+          if (fresh.isEmpty) {
+            await tryNativeFetch();
+          }
+          if (fresh.isEmpty) {
+            await tryHttpCascade(viaProxy: false);
+          }
+        } else {
+          await tryNativeFetch();
+          if (fresh.isEmpty) {
+            await tryHttpCascade(viaProxy: false);
+          }
         }
       }
 
@@ -2079,6 +2128,7 @@ class AppController extends ChangeNotifier {
       if (parsedTitle.isEmpty) {
         final rawTitle = response?.headers.value('profile-title') ??
             response?.headers.value('Profile-Title') ??
+            nativeProfileTitle ??
             bodyProfileTitle ??
             '';
         final decodedTitle = decodeMetaValue(rawTitle);
@@ -2088,6 +2138,7 @@ class AppController extends ChangeNotifier {
       }
       final supportUrl = response?.headers.value('support-url') ??
           response?.headers.value('profile-web-page-url') ??
+          nativeSupportUrl ??
           bodySupportUrl ??
           bodyWebUrl ??
           sub.supportUrl;

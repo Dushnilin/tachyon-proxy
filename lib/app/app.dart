@@ -133,16 +133,21 @@ class _RootShellState extends State<RootShell> with WidgetsBindingObserver {
       if (raw.isEmpty || raw == _lastCheckedClip) return;
       _lastCheckedClip = raw;
 
-      final isLink = raw.startsWith('http://') ||
-          raw.startsWith('https://') ||
-          raw.startsWith('vless://') ||
-          raw.startsWith('vmess://') ||
-          raw.startsWith('trojan://') ||
-          raw.startsWith('ss://') ||
-          raw.startsWith('hy2://') ||
-          raw.startsWith('hysteria2://') ||
-          raw.startsWith('tuic://') ||
-          raw.startsWith('anytls://');
+      final lower = raw.toLowerCase();
+      final isLink = lower.startsWith('http://') ||
+          lower.startsWith('https://') ||
+          lower.startsWith('happ://') ||
+          lower.startsWith('v2raytun://') ||
+          lower.startsWith('incy://') ||
+          lower.startsWith('sub://') ||
+          lower.startsWith('vless://') ||
+          lower.startsWith('vmess://') ||
+          lower.startsWith('trojan://') ||
+          lower.startsWith('ss://') ||
+          lower.startsWith('hy2://') ||
+          lower.startsWith('hysteria2://') ||
+          lower.startsWith('tuic://') ||
+          lower.startsWith('anytls://');
 
       if (!isLink || !mounted) return;
 

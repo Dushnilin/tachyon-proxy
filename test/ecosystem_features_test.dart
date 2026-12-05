@@ -1,11 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tachyon_proxy/core/app_controller.dart';
 import 'package:tachyon_proxy/core/l10n/app_locale.dart';
 import 'package:tachyon_proxy/core/models/runtime_config.dart';
+import 'package:tachyon_proxy/core/services/core_bridge.dart';
 import 'package:tachyon_proxy/core/services/link_parser.dart';
+import 'package:tachyon_proxy/core/services/lists_repository.dart';
 import 'package:tachyon_proxy/core/services/privacy_mask.dart';
 import 'package:tachyon_proxy/core/services/settings_store.dart';
 import 'package:tachyon_proxy/core/services/support_bundle.dart';
@@ -277,6 +280,113 @@ void main() {
       expect(decoded.nodes.single, 'vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#N1');
       expect(decoded.trsLists, ['youtube', 'discord']);
       expect(decoded.dns.fakeip, isTrue);
+    });
+  });
+
+  group('Encrypted subscription links', () {
+    test('recognizes happ://crypt*, v2raytun://crypt*, incy://crypt1*, and bare crypt*/ prefixes', () {
+      for (final valid in const [
+        'happ://crypt/abc123',
+        'happ://crypt2/abc123',
+        'happ://crypt3/abc123',
+        'happ://crypt4/abc123XYZ',
+        'HAPP://CRYPT5/abc123XYZ',
+        'crypt4/abc123XYZ',
+        'v2raytun://crypt/abc123',
+        'incy://crypt1/abc123',
+      ]) {
+        expect(AppController.isEncryptedSubscriptionLink(valid), isTrue, reason: valid);
+      }
+
+      for (final invalid in const [
+        '',
+        'happ://add/https://example.com/sub',
+        'vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#N1',
+        'https://example.com/sub',
+        'happ://crypt4/line1\nhapp://crypt4/line2',
+      ]) {
+        expect(AppController.isEncryptedSubscriptionLink(invalid), isFalse, reason: invalid);
+      }
+    });
+
+    test('importProfiles and addSubscription route happ://crypt4/... directly to native fetchSubscription', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tmpDir = await Directory.systemTemp.createTemp('tachyon_crypt4_test_');
+      addTearDown(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        try {
+          if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+        } catch (_) {}
+      });
+
+      final fetchedUrls = <String>[];
+      const vpnChannel = MethodChannel('app.tachyon.proxy/vpn');
+      const eventsChannel = MethodChannel('app.tachyon.proxy/events');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        if (call.method == 'fetchSubscription') {
+          final args = Map<Object?, Object?>.from(call.arguments as Map);
+          fetchedUrls.add(args['url']?.toString() ?? '');
+          return jsonEncode({
+            'ok': true,
+            'body': '',
+            'profile_title': 'MyEncryptedSub',
+            'support_url': 'https://example.org/support',
+            'nodes': [
+              {
+                'type': 'vless',
+                'tag': 'DE-Node-1',
+                'server': '198.51.100.77',
+                'server_port': 443,
+                'uuid': '11111111-2222-3333-4444-555555555555',
+              },
+            ],
+            'primary_tags': ['DE-Node-1'],
+          });
+        }
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          'parseSubscription' => '{"ok":false,"error":"not inline"}',
+          _ => null,
+        };
+      });
+      messenger.setMockMethodCallHandler(eventsChannel, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(vpnChannel, null);
+        messenger.setMockMethodCallHandler(eventsChannel, null);
+      });
+
+      final store = SettingsStore(directory: tmpDir.path);
+      final controller = AppController(
+        store: store,
+        bridge: CoreBridge.instance,
+        lists: ListsRepository(directory: tmpDir.path),
+      );
+      addTearDown(controller.dispose);
+      await controller.bootstrap();
+
+      const crypt4Link = 'happ://crypt4/abcDEF1234567890';
+      final directRes = await controller.importProfiles(crypt4Link);
+      expect(directRes, -1);
+      expect(controller.lastError, isEmpty);
+      expect(fetchedUrls, [crypt4Link]);
+      expect(controller.settings.subscriptions.any((s) => s.url == crypt4Link && s.name == 'MyEncryptedSub' && s.supportUrl == 'https://example.org/support'), isTrue);
+      expect(controller.settings.profiles.any((p) => p.server == '198.51.100.77' && p.name == 'DE-Node-1'), isTrue);
+
+      fetchedUrls.clear();
+      const crypt4WrappedInMsg = 'Ваша подписка готова:\nhapp://crypt4/nextXYZ987654\nОткройте в приложении.';
+      final msgRes = await controller.importProfiles(crypt4WrappedInMsg);
+      expect(msgRes, -1);
+      expect(controller.lastError, isEmpty);
+      expect(fetchedUrls, ['happ://crypt4/nextXYZ987654']);
+
+      fetchedUrls.clear();
+      await controller.addSubscription('happ://crypt5/thirdABC000');
+      expect(controller.lastError, isEmpty);
+      expect(fetchedUrls, ['happ://crypt5/thirdABC000']);
     });
   });
 }

@@ -163,17 +163,63 @@ import UniformTypeIdentifiers
             let customUa = (args?["customUa"] as? String) ?? ""
             let sendHwid = (args?["sendHwid"] as? Bool) ?? true
             let customHwid = (args?["customHwid"] as? String) ?? ""
-            performIosSubscriptionFetch(
-                urlStr: urlStr,
-                customUa: customUa,
-                sendHwid: sendHwid,
-                customHwid: customHwid,
-                result: result
-            )
+            let insecure = (args?["insecure"] as? Bool) ?? false
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rawPtr: UnsafeMutablePointer<CChar>? = urlStr.withCString { cUrl in
+                    customUa.withCString { cUa in
+                        customHwid.withCString { cHwid in
+                            tachyon_core_fetch_subscription(
+                                cUrl,
+                                cUa,
+                                sendHwid ? 1 : 0,
+                                cHwid,
+                                insecure ? 1 : 0
+                            )
+                        }
+                    }
+                }
+                if let ptr = rawPtr {
+                    defer { tachyon_core_string_free(ptr) }
+                    let json = String(cString: ptr)
+                    DispatchQueue.main.async {
+                        result(json)
+                    }
+                    return
+                }
+                let lowerUrl = urlStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowerUrl.hasPrefix("http://") || lowerUrl.hasPrefix("https://") {
+                    performIosSubscriptionFetch(
+                        urlStr: urlStr,
+                        customUa: customUa,
+                        sendHwid: sendHwid,
+                        customHwid: customHwid,
+                        result: result
+                    )
+                } else {
+                    DispatchQueue.main.async {
+                        result("{\"ok\":false,\"error\":\"не удалось загрузить подписку через ядро\"}")
+                    }
+                }
+            }
 
         case "parseSubscription":
-            // В iOS используем встроенный универсальный парсер подписок
-            result(nil)
+            let payloadStr = (args?["payload"] as? String) ?? ""
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rawPtr = payloadStr.withCString { cPayload in
+                    tachyon_core_parse_subscription(cPayload)
+                }
+                guard let ptr = rawPtr else {
+                    DispatchQueue.main.async {
+                        result(nil)
+                    }
+                    return
+                }
+                defer { tachyon_core_string_free(ptr) }
+                let json = String(cString: ptr)
+                DispatchQueue.main.async {
+                    result(json)
+                }
+            }
 
         case "start":
             let config = (args?["config"] as? String) ?? ""
@@ -1100,7 +1146,7 @@ private func performIosSubscriptionFetch(
         return
     }
     let appVer = tachyonInstalledAppVersion()
-    let uaVer = appVer.isEmpty ? "0.2.1" : appVer
+    let uaVer = appVer.isEmpty ? "0.2.2" : appVer
     let userAgents: [String] = {
         var list: [String] = []
         let c = customUa.trimmingCharacters(in: .whitespacesAndNewlines)

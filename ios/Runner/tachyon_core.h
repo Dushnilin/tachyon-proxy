@@ -15,6 +15,14 @@ int32_t tachyon_core_start(const char *config_json, int32_t tun_fd);
 int32_t tachyon_core_reload(const char *config_json);
 int32_t tachyon_core_stop(void);
 int32_t tachyon_core_is_running(void);
+char *tachyon_core_fetch_subscription(
+    const char *url,
+    const char *custom_ua,
+    int32_t send_hwid,
+    const char *custom_hwid,
+    int32_t insecure
+);
+char *tachyon_core_parse_subscription(const char *payload);
 
 #ifdef __cplusplus
 }

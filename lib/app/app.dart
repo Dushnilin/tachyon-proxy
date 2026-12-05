@@ -140,6 +140,12 @@ class _RootShellState extends State<RootShell> with WidgetsBindingObserver {
           lower.startsWith('v2raytun://') ||
           lower.startsWith('incy://') ||
           lower.startsWith('sub://') ||
+          lower.startsWith('ssd://') ||
+          lower.startsWith('ssconf://') ||
+          lower.startsWith('shadowrocket://') ||
+          lower.startsWith('nekobox://') ||
+          lower.startsWith('amnezia://') ||
+          lower.startsWith('clash-verge://') ||
           lower.startsWith('vless://') ||
           lower.startsWith('vmess://') ||
           lower.startsWith('trojan://') ||

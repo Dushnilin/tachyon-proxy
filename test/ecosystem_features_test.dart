@@ -387,6 +387,119 @@ void main() {
       await controller.addSubscription('happ://crypt5/thirdABC000');
       expect(controller.lastError, isEmpty);
       expect(fetchedUrls, ['happ://crypt5/thirdABC000']);
+
+      const targetSubUrl = 'https://sub.example.org/feed?x=1';
+      final encSubUrl = Uri.encodeComponent(targetSubUrl);
+      final subB64 = base64UrlEncode(utf8.encode(targetSubUrl));
+      final allWrappers = <String>[
+        'happ://add/$targetSubUrl',
+        'happ://import/$targetSubUrl',
+        'happ://sub/$encSubUrl',
+        'v2raytun://import/$encSubUrl',
+        'incy://add/$targetSubUrl',
+        'hiddify://import/$targetSubUrl',
+        'clash://install-config?url=$encSubUrl',
+        'clash-verge://install-config?url=$encSubUrl',
+        'sing-box://import-remote-profile?url=$encSubUrl',
+        'v2rayng://install-sub?url=$encSubUrl',
+        'shadowrocket://add/$encSubUrl',
+        'streisand://import/$targetSubUrl',
+        'nekobox://import/$targetSubUrl',
+        'amnezia://import/$targetSubUrl',
+        'ssconf://sub.example.org/feed?x=1',
+        'sub://$subB64',
+        'sub://$targetSubUrl',
+      ];
+      for (final wrapped in allWrappers) {
+        fetchedUrls.clear();
+        final res = await controller.importProfiles(wrapped);
+        expect(res, -1, reason: 'importProfiles failed for $wrapped');
+        expect(controller.lastError, isEmpty, reason: wrapped);
+        expect(fetchedUrls, [targetSubUrl], reason: wrapped);
+      }
+
+      for (final encLink in const [
+        'happ://crypt/v1pay',
+        'happ://crypt2/v2pay',
+        'happ://crypt3/v3pay',
+        'happ://crypt4/v4pay',
+        'happ://crypt5/v5pay',
+        'crypt4/bare4pay',
+        'crypt5/bare5pay',
+        'v2raytun://crypt/v2tpay',
+        'incy://crypt1/incypay',
+      ]) {
+        fetchedUrls.clear();
+        final res = await controller.importProfiles(encLink);
+        expect(res, -1, reason: 'importProfiles failed for $encLink');
+        expect(controller.lastError, isEmpty, reason: encLink);
+        expect(fetchedUrls, [encLink], reason: encLink);
+      }
+
+      // Offline structured formats routed through native parseSubscription -> AppController
+      final ssdJson = jsonEncode({
+        'airport': 'SSDAirport',
+        'port': 8388,
+        'encryption': 'aes-256-gcm',
+        'password': 'pw',
+        'servers': [
+          {'server': '198.51.100.88', 'remarks': 'SSD-Server'},
+        ],
+      });
+      final ssdPayload = 'ssd://${base64Encode(utf8.encode(ssdJson))}';
+      final sip008Payload = jsonEncode({
+        'version': 1,
+        'servers': [
+          {
+            'id': 's1',
+            'remarks': 'SIP-Server',
+            'server': '198.51.100.89',
+            'server_port': 8388,
+            'method': 'aes-256-gcm',
+            'password': 'pw',
+          },
+        ],
+      });
+      final clashPayload =
+          'proxies:\n  - name: Clash-Node\n    type: ss\n    server: 198.51.100.90\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n';
+      final wgPayload =
+          '[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 198.51.100.91:51820\nAllowedIPs = 0.0.0.0/0\n';
+
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        if (call.method == 'parseSubscription') {
+          final raw = (call.arguments as Map)['payload']?.toString() ?? '';
+          if (raw.startsWith('ssd://')) {
+            return jsonEncode({
+              'ok': true,
+              'nodes': [
+                {
+                  'type': 'shadowsocks',
+                  'tag': 'SSD-Server',
+                  'server': '198.51.100.88',
+                  'server_port': 8388,
+                  'method': 'aes-256-gcm',
+                  'password': 'pw',
+                },
+              ],
+              'primary_tags': ['SSD-Server'],
+            });
+          }
+          return '{"ok":false,"error":"not inline"}';
+        }
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          _ => null,
+        };
+      });
+
+      for (final offlinePayload in [ssdPayload, sip008Payload, clashPayload, wgPayload]) {
+        final cnt = await controller.importProfiles(offlinePayload);
+        expect(cnt, greaterThan(0), reason: 'offline format failed: $offlinePayload');
+        expect(controller.lastError, isEmpty);
+      }
     });
   });
 }

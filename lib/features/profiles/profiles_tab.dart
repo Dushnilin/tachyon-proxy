@@ -940,6 +940,12 @@ class _ProfilesTabState extends State<ProfilesTab> {
             clipLower.startsWith('v2raytun://') ||
             clipLower.startsWith('incy://') ||
             clipLower.startsWith('sub://') ||
+            clipLower.startsWith('ssd://') ||
+            clipLower.startsWith('ssconf://') ||
+            clipLower.startsWith('shadowrocket://') ||
+            clipLower.startsWith('nekobox://') ||
+            clipLower.startsWith('amnezia://') ||
+            clipLower.startsWith('clash-verge://') ||
             clipLower.startsWith('vless://') ||
             clipLower.startsWith('trojan://') ||
             clipLower.startsWith('ss://') ||

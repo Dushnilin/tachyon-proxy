@@ -981,7 +981,7 @@ class AppController extends ChangeNotifier {
       ).hasMatch(payload);
       if (!hasDirectProxyScheme) {
         final deepMatch = RegExp(
-          r'(v2raytun|happ|incy|hiddify|sing-box|clash|v2rayng|streisand|karing|flclash|sub|tachyon)://[^\s"<>]+',
+          r'(v2raytun|happ|incy|hiddify|sing-box|clashmeta|clash-verge|clash|mihomo|flclash|v2rayng|v2rayn|shadowrocket|streisand|nekobox|amnezia|karing|ssconf|sub|tachyon)://[^\s"<>]+',
           caseSensitive: false,
         ).firstMatch(payload);
         if (deepMatch != null) {
@@ -1326,17 +1326,34 @@ class AppController extends ChangeNotifier {
         } catch (_) {}
       }
     }
-    if (lower.startsWith('v2raytun://') ||
-        lower.startsWith('happ://') ||
-        lower.startsWith('v2rayng://') ||
-        lower.startsWith('clash://') ||
-        lower.startsWith('clashmeta://') ||
-        lower.startsWith('flclash://') ||
-        lower.startsWith('sing-box://') ||
-        lower.startsWith('hiddify://') ||
-        lower.startsWith('streisand://') ||
-        lower.startsWith('karing://') ||
-        lower.startsWith('tachyon://')) {
+    if (lower.startsWith('ssconf://')) {
+      final rest = trimmed.substring('ssconf://'.length).split('#').first.trim();
+      if (rest.startsWith('http://') || rest.startsWith('https://')) {
+        return rest;
+      }
+      if (rest.isNotEmpty) {
+        return 'https://$rest';
+      }
+    }
+    if (!isEncryptedSubscriptionLink(trimmed) &&
+        (lower.startsWith('v2raytun://') ||
+            lower.startsWith('happ://') ||
+            lower.startsWith('incy://') ||
+            lower.startsWith('v2rayng://') ||
+            lower.startsWith('v2rayn://') ||
+            lower.startsWith('clash://') ||
+            lower.startsWith('clashmeta://') ||
+            lower.startsWith('clash-verge://') ||
+            lower.startsWith('mihomo://') ||
+            lower.startsWith('flclash://') ||
+            lower.startsWith('sing-box://') ||
+            lower.startsWith('hiddify://') ||
+            lower.startsWith('shadowrocket://') ||
+            lower.startsWith('streisand://') ||
+            lower.startsWith('nekobox://') ||
+            lower.startsWith('amnezia://') ||
+            lower.startsWith('karing://') ||
+            lower.startsWith('tachyon://'))) {
       final uri = Uri.tryParse(trimmed);
       final urlParam = uri?.queryParameters['url'] ??
           uri?.queryParameters['config'] ??
@@ -1344,19 +1361,21 @@ class AppController extends ChangeNotifier {
       if (urlParam != null && urlParam.isNotEmpty) {
         return Uri.decodeComponent(urlParam).trim();
       }
-      final idx = trimmed.indexOf('https://');
-      if (idx > 0) {
-        final tail = trimmed.substring(idx).split('#').first.trim();
-        return tail.contains('%3A%2F%2F') || tail.contains('%2F')
-            ? Uri.decodeComponent(tail)
-            : tail;
+      final schemeSep = trimmed.indexOf('://');
+      final after = schemeSep > 0 ? trimmed.substring(schemeSep + 3) : trimmed;
+      var decodedAfter = after;
+      if (after.contains('%3A%2F%2F') || after.contains('%2F')) {
+        try {
+          decodedAfter = Uri.decodeComponent(after);
+        } catch (_) {}
       }
-      final idxHttp = trimmed.indexOf('http://');
-      if (idxHttp > 0) {
-        final tail = trimmed.substring(idxHttp).split('#').first.trim();
-        return tail.contains('%3A%2F%2F') || tail.contains('%2F')
-            ? Uri.decodeComponent(tail)
-            : tail;
+      final idx = decodedAfter.indexOf('https://');
+      if (idx >= 0) {
+        return decodedAfter.substring(idx).split('#').first.trim();
+      }
+      final idxHttp = decodedAfter.indexOf('http://');
+      if (idxHttp >= 0) {
+        return decodedAfter.substring(idxHttp).split('#').first.trim();
       }
     }
     return null;

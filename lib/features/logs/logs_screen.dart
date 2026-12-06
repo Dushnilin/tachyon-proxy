@@ -23,23 +23,43 @@ class _LogsScreenState extends State<LogsScreen> {
   bool _liveTail = true;
   String _query = '';
   String _levelFilter = 'ALL'; // ALL, ERROR, WARN, INFO
-  Timer? _timer;
+  StreamSubscription<String>? _wsSub;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _reload();
-      _timer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
-        if (_liveTail) _reload();
+      _reload().then((_) {
+        if (mounted && _liveTail) {
+          _startWsStream();
+        }
       });
     });
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _wsSub?.cancel();
     super.dispose();
+  }
+
+  void _startWsStream() {
+    _wsSub?.cancel();
+    final controller = AppScope.read(context);
+    if (!controller.tunnel.status.isActive) return;
+    _wsSub = controller.watchLiveLogs().listen((line) {
+      if (!mounted || !_liveTail) return;
+      setState(() {
+        final next = [..._lines, line];
+        _lines = next.length > 1000 ? next.sublist(next.length - 1000) : next;
+        _loading = false;
+      });
+    });
+  }
+
+  void _stopWsStream() {
+    _wsSub?.cancel();
+    _wsSub = null;
   }
 
   Future<void> _reload() async {
@@ -87,7 +107,16 @@ class _LogsScreenState extends State<LogsScreen> {
         actions: [
           IconButton(
             tooltip: _liveTail ? 'Пауза автообновления' : 'Включить Live-tail',
-            onPressed: () => setState(() => _liveTail = !_liveTail),
+            onPressed: () {
+              setState(() => _liveTail = !_liveTail);
+              if (_liveTail) {
+                _reload().then((_) {
+                  if (mounted && _liveTail) _startWsStream();
+                });
+              } else {
+                _stopWsStream();
+              }
+            },
             icon: Icon(
               _liveTail ? Icons.pause_circle_outline : Icons.play_circle_outline,
               color: _liveTail ? tokens.success : tokens.muted,

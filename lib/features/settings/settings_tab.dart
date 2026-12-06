@@ -1768,7 +1768,7 @@ class _HomeWifiSettingsCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Введите точное название Wi-Fi сети (например, домашнего или офисного роутера). При подключении к ней маршрутизация будет автоматически отключаться:',
+                'Введите точное название Wi-Fi сети (например, домашнего или офисного роутера).',
                 style: Theme.of(ctx).textTheme.bodySmall,
               ),
               const SizedBox(height: Space.md),
@@ -1811,12 +1811,70 @@ class _HomeWifiSettingsCard extends StatelessWidget {
     textCtrl.dispose();
   }
 
+  Future<void> _showAddBssidDialog(BuildContext context) async {
+    final textCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Добавить Wi-Fi BSSID (MAC)'),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Введите BSSID роутера (MAC-адрес точки доступа, например aa:bb:cc:dd:ee:ff).',
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+              const SizedBox(height: Space.md),
+              TextField(
+                controller: textCtrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  hintText: 'aa:bb:cc:dd:ee:ff',
+                  prefixIcon: Icon(Icons.router_outlined, size: 18),
+                ),
+                onSubmitted: (val) {
+                  final clean = val.trim().toLowerCase();
+                  if (clean.isNotEmpty) {
+                    controller.addTrustedWifiBssid(clean);
+                    Navigator.pop(ctx);
+                  }
+                },
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final clean = textCtrl.text.trim().toLowerCase();
+              if (clean.isNotEmpty) {
+                controller.addTrustedWifiBssid(clean);
+              }
+              Navigator.pop(ctx);
+            },
+            child: const Text('Добавить'),
+          ),
+        ],
+      ),
+    );
+    textCtrl.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     final settings = controller.settings;
     final trusted = settings.trustedWifiSsids;
+    final trustedBssids = settings.trustedWifiBssids;
     final currentSsid = controller.currentWifiSsid;
+    final currentBssid = controller.currentWifiBssid;
     final isWifi = controller.isWifiConnected;
     final hasPerm = controller.hasWifiPermission;
     final locEnabled = controller.wifiLocationEnabled;
@@ -1841,11 +1899,35 @@ class _HomeWifiSettingsCard extends StatelessWidget {
         children: [
           SwitchRow(
             title: 'Авто-пауза в домашних Wi-Fi сетях',
-            subtitle: trusted.isEmpty
+            subtitle: trusted.isEmpty && trustedBssids.isEmpty
                 ? 'Отключать VPN при входе в выбранные сети (роутер с Tachyon)'
-                : 'Активно для сетей: ${trusted.map((s) => controller.privacyMode ? PrivacyMask.maskSsid(s) : s).join(", ")}',
+                : 'Активно для сетей: ${[...trusted, ...trustedBssids].map((s) => controller.privacyMode ? PrivacyMask.maskSsid(s) : s).join(", ")}',
             value: settings.homeWifiMode,
             onChanged: controller.setHomeWifiMode,
+          ),
+          const Hairline(),
+          SwitchRow(
+            title: 'Прямой маршрут ядра (wifi_ssid / wifi_bssid)',
+            subtitle:
+                'Направлять трафик доверенных Wi-Fi в direct без остановки туннеля',
+            value: settings.trustedWifiDirectRule,
+            onChanged: controller.setTrustedWifiDirectRule,
+          ),
+          const Hairline(),
+          SwitchRow(
+            title: 'Экономия на лимитных сетях (network_is_expensive)',
+            subtitle:
+                'Автоматически переводить трафик в direct на тарифицируемом подключении${controller.isNetworkExpensive ? " · сейчас: лимитная" : ""}',
+            value: settings.directOnExpensive,
+            onChanged: controller.setDirectOnExpensive,
+          ),
+          const Hairline(),
+          SwitchRow(
+            title: 'Режим экономии трафика ОС (network_is_constrained)',
+            subtitle:
+                'Направлять трафик в direct при включённом Data Saver / Low Data Mode${controller.isNetworkConstrained ? " · сейчас: активен" : ""}',
+            value: settings.directOnConstrained,
+            onChanged: controller.setDirectOnConstrained,
           ),
           const Hairline(),
           Padding(
@@ -1925,10 +2007,33 @@ class _HomeWifiSettingsCard extends StatelessWidget {
                   icon: const Icon(Icons.add_rounded, size: 14),
                   label: const Text('SSID', style: TextStyle(fontSize: 11.5)),
                 ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 28),
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => _showAddBssidDialog(context),
+                  icon: const Icon(Icons.add_rounded, size: 14),
+                  label: const Text('BSSID', style: TextStyle(fontSize: 11.5)),
+                ),
+                if (currentBssid.isNotEmpty &&
+                    !trustedBssids.any(
+                      (b) => b.trim().toLowerCase() == currentBssid.trim().toLowerCase(),
+                    ))
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(0, 28),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () => controller.addTrustedWifiBssid(currentBssid),
+                    child: const Text('+Текущ. MAC', style: TextStyle(fontSize: 11)),
+                  ),
               ],
             ),
           ),
-          if (trusted.isNotEmpty || nearbySuggestions.isNotEmpty) ...[
+          if (trusted.isNotEmpty || trustedBssids.isNotEmpty || nearbySuggestions.isNotEmpty) ...[
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
               child: Wrap(
@@ -1960,6 +2065,43 @@ class _HomeWifiSettingsCard extends StatelessWidget {
                               controller.privacyMode
                                   ? PrivacyMask.maskSsid(ssid)
                                   : ssid,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                                color: tokens.ink,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(Icons.close_rounded, size: 12, color: tokens.muted),
+                          ],
+                        ),
+                      ),
+                    ),
+                  for (final bssid in trustedBssids)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(4),
+                      onTap: () => controller.removeTrustedWifiBssid(bssid),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: tokens.success.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(
+                            color: tokens.success.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.router_outlined, size: 12, color: tokens.success),
+                            const SizedBox(width: 4),
+                            Text(
+                              controller.privacyMode
+                                  ? PrivacyMask.maskSsid(bssid)
+                                  : bssid,
                               style: TextStyle(
                                 fontSize: 11,
                                 fontFamily: 'monospace',

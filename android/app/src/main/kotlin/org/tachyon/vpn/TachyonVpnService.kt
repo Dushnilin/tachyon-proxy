@@ -707,6 +707,11 @@ class TachyonVpnService : VpnService() {
             "Запуск ядра: server=$currentServerName, mtu=$mtu, proxyOnly=$proxyOnly, configBytes=${config.length}",
         )
 
+        runCatching {
+            TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this))
+            syncUidPackagesToCore()
+        }
+
         running = true
         pausedByWifi = false
         coreThread = Thread({
@@ -906,7 +911,12 @@ class TachyonVpnService : VpnService() {
                     }
                 }
                 TunnelStateHolder.dispatchCommand("network_changed")
-                lifecycleExecutor.execute { runCatching { evaluateHomeWifiState() } }
+                lifecycleExecutor.execute {
+                    runCatching {
+                        TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this@TachyonVpnService))
+                    }
+                    runCatching { evaluateHomeWifiState() }
+                }
             }
 
             override fun onCapabilitiesChanged(
@@ -920,7 +930,12 @@ class TachyonVpnService : VpnService() {
                     runCatching { setUnderlyingNetworks(arrayOf(network)) }
                 }
                 TunnelStateHolder.dispatchCommand("network_changed")
-                lifecycleExecutor.execute { runCatching { evaluateHomeWifiState() } }
+                lifecycleExecutor.execute {
+                    runCatching {
+                        TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this@TachyonVpnService))
+                    }
+                    runCatching { evaluateHomeWifiState() }
+                }
             }
 
             override fun onLost(network: Network) {
@@ -935,7 +950,12 @@ class TachyonVpnService : VpnService() {
                     }
                 }
                 TunnelStateHolder.dispatchCommand("network_changed")
-                lifecycleExecutor.execute { runCatching { evaluateHomeWifiState() } }
+                lifecycleExecutor.execute {
+                    runCatching {
+                        TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this@TachyonVpnService))
+                    }
+                    runCatching { evaluateHomeWifiState() }
+                }
             }
         }
         try {
@@ -1285,6 +1305,21 @@ class TachyonVpnService : VpnService() {
         }
         walk(0L, 0)
         return out
+    }
+
+    @Suppress("DEPRECATION")
+    private fun syncUidPackagesToCore() {
+        val manager = packageManager
+        val packages = runCatching { manager.getInstalledPackages(0) }.getOrNull() ?: return
+        val map = JSONObject()
+        for (info in packages) {
+            val uid = info.applicationInfo?.uid ?: continue
+            val pkg = info.packageName
+            if (uid >= 0 && !pkg.isNullOrEmpty() && !map.has(uid.toString())) {
+                map.put(uid.toString(), pkg)
+            }
+        }
+        TachyonCore.updateUidPackages(map.toString())
     }
 
     companion object {

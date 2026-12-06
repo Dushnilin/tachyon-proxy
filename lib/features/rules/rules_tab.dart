@@ -504,16 +504,104 @@ class _RulesTabState extends State<RulesTab> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      DropdownMenuItem(
+                        value: 'package_name_regex',
+                        child: Text(
+                          'RegExp пакета Android (package_name_regex)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'process_path_regex',
+                        child: Text(
+                          'RegExp пути процесса (process_path_regex)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'wifi_ssid',
+                        child: Text(
+                          'Wi-Fi SSID (wifi_ssid)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'wifi_bssid',
+                        child: Text(
+                          'Wi-Fi BSSID / MAC (wifi_bssid)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'network_type',
+                        child: Text(
+                          'Тип сети (network_type)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'network_is_expensive',
+                        child: Text(
+                          'Лимитная сеть (network_is_expensive)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'network_is_constrained',
+                        child: Text(
+                          'Режим экономии трафика (network_is_constrained)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      DropdownMenuItem(
+                        value: 'clash_mode',
+                        child: Text(
+                          'Режим Clash (clash_mode)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ],
-                    onChanged: (v) => setStateLocal(() => ruleType = v ?? ruleType),
+                    onChanged: (v) {
+                      setStateLocal(() {
+                        ruleType = v ?? ruleType;
+                        if ((ruleType == 'network_is_expensive' ||
+                                ruleType == 'network_is_constrained') &&
+                            valueCtrl.text.trim().isEmpty) {
+                          valueCtrl.text = 'true';
+                        } else if (ruleType == 'network_type' &&
+                            valueCtrl.text.trim().isEmpty) {
+                          valueCtrl.text = 'cellular';
+                        }
+                      });
+                    },
                   ),
                   const SizedBox(height: Space.md),
                   TextField(
                     controller: valueCtrl,
                     autofocus: true,
                     decoration: InputDecoration(
-                      labelText: ruleType == 'ip_cidr' ? 'IP или CIDR' : 'Домен / слово',
-                      hintText: ruleType == 'ip_cidr' ? '1.1.1.1/32' : 'example.com',
+                      labelText: switch (ruleType) {
+                        'ip_cidr' => 'IP или CIDR',
+                        'package_name_regex' => 'Регулярное выражение пакета',
+                        'process_path_regex' => 'Регулярное выражение пути процесса',
+                        'wifi_ssid' => 'Имя Wi-Fi сети (SSID)',
+                        'wifi_bssid' => 'MAC точки доступа (BSSID)',
+                        'network_type' => 'Тип сети',
+                        'network_is_expensive' || 'network_is_constrained' => 'Флаг (true / false)',
+                        'clash_mode' => 'Имя режима Clash (slug)',
+                        _ => 'Домен / слово',
+                      },
+                      hintText: switch (ruleType) {
+                        'ip_cidr' => '1.1.1.1/32',
+                        'package_name_regex' => r'^com\.google\..*',
+                        'process_path_regex' => r'.*/browser$',
+                        'wifi_ssid' => 'Home_WiFi',
+                        'wifi_bssid' => 'aa:bb:cc:dd:ee:ff',
+                        'network_type' => 'wifi, cellular, ethernet',
+                        'network_is_expensive' || 'network_is_constrained' => 'true',
+                        'clash_mode' => 'work',
+                        _ => 'example.com',
+                      },
                     ),
                   ),
                   const SizedBox(height: Space.md),
@@ -624,6 +712,14 @@ class _CustomRulesSection extends StatelessWidget {
     'domain': 'Точный домен',
     'domain_keyword': 'Ключевое слово',
     'ip_cidr': 'IP / Подсеть',
+    'package_name_regex': 'RegExp пакета',
+    'process_path_regex': 'RegExp процесса',
+    'wifi_ssid': 'Wi-Fi SSID',
+    'wifi_bssid': 'Wi-Fi BSSID',
+    'network_type': 'Тип сети',
+    'network_is_expensive': 'Лимитная сеть',
+    'network_is_constrained': 'Экономия трафика',
+    'clash_mode': 'Режим Clash',
   };
 
   @override
@@ -989,42 +1085,66 @@ class _ModeSelector extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     final mode = controller.settings.routingMode;
+    final customClashModes = controller.clashModeList
+        .where((m) => m != 'rule' && m != 'global' && m != 'direct')
+        .toList(growable: false);
 
     return HairlineCard(
       padding: const EdgeInsets.all(Space.sm),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          for (final option in RoutingMode.values)
-            Expanded(
-              child: FocusableTap(
-                borderRadius: BorderRadius.circular(Radii.control),
-                onTap: () => controller.setRoutingMode(option),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  padding: const EdgeInsets.symmetric(vertical: Space.md),
-                  decoration: BoxDecoration(
-                    color: mode == option ? tokens.accentSoft : Colors.transparent,
+          Row(
+            children: [
+              for (final option in RoutingMode.values)
+                Expanded(
+                  child: FocusableTap(
                     borderRadius: BorderRadius.circular(Radii.control),
-                    border: Border.all(
-                      color: mode == option ? tokens.accent : Colors.transparent,
-                    ),
-                  ),
-                  child: Column(
-                    children: [
-                      Text(
-                        option.label,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: mode == option ? tokens.ink : tokens.muted,
+                    onTap: () => controller.setRoutingMode(option),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      padding: const EdgeInsets.symmetric(vertical: Space.md),
+                      decoration: BoxDecoration(
+                        color: mode == option ? tokens.accentSoft : Colors.transparent,
+                        borderRadius: BorderRadius.circular(Radii.control),
+                        border: Border.all(
+                          color: mode == option ? tokens.accent : Colors.transparent,
                         ),
                       ),
-                    ],
+                      child: Column(
+                        children: [
+                          Text(
+                            option.label,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: mode == option ? tokens.ink : tokens.muted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-              ),
+            ],
+          ),
+          if (customClashModes.isNotEmpty) ...[
+            const SizedBox(height: Space.xs),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final slug in customClashModes)
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(slug, style: const TextStyle(fontSize: 11)),
+                    selected: controller.clashMode == slug,
+                    onSelected: (_) => controller.setClashMode(slug),
+                  ),
+              ],
             ),
+          ],
         ],
       ),
     );

@@ -163,6 +163,45 @@ class CoreBridge {
     }
   }
 
+  /// Применяет бинарную TDLT-дельту к локальному `.trs` файлу.
+  Future<Uint8List?> applyDelta(Uint8List base, Uint8List patch) async {
+    if (base.isEmpty || patch.isEmpty) return null;
+    try {
+      return await _channel.invokeMethod<Uint8List>('applyDelta', {
+        'base': base,
+        'patch': patch,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Передаёт состояние физической сети в нативное ядро.
+  Future<bool> setNetworkState([Map<String, dynamic>? state]) async {
+    try {
+      final payload = state == null ? null : jsonEncode(state);
+      return await _channel.invokeMethod<bool>('setNetworkState', {
+            'json': ?payload,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Передаёт карту UID -> package_name в нативное ядро.
+  Future<int> setUidPackages([Map<String, String>? uidPackages]) async {
+    try {
+      final payload = uidPackages == null ? null : jsonEncode(uidPackages);
+      return await _channel.invokeMethod<int>('setUidPackages', {
+            'json': ?payload,
+          }) ??
+          -1;
+    } catch (_) {
+      return -1;
+    }
+  }
+
   /// Кэш иконок установленных приложений.
   final Map<String, Uint8List?> _iconCache = {};
 
@@ -335,13 +374,17 @@ class CoreBridge {
     }
   }
 
-  /// Возвращает текущий SSID Wi-Fi, статус разрешения геолокации и список видимых рядом сетей.
+  /// Возвращает текущий SSID/BSSID Wi-Fi, параметры сети, статус разрешения геолокации и видимые сети.
   Future<WifiStatusInfo> wifiInfo() async {
     try {
       final data = await _channel.invokeMapMethod<String, dynamic>('wifiInfo');
       if (data == null) return const WifiStatusInfo();
       return WifiStatusInfo(
         ssid: (data['ssid'] as String?)?.trim() ?? '',
+        bssid: (data['bssid'] as String?)?.trim().toLowerCase() ?? '',
+        networkType: (data['networkType'] as String?)?.trim().toLowerCase() ?? '',
+        isExpensive: data['isExpensive'] == true,
+        isConstrained: data['isConstrained'] == true,
         isWifi: data['isWifi'] == true,
         hasPermission: data['hasPermission'] == true,
         locationEnabled: data['locationEnabled'] != false,
@@ -640,10 +683,14 @@ class InstalledApp {
   final bool system;
 }
 
-/// Информация о текущем подключении Wi-Fi и списке видимых сетей.
+/// Информация о текущем подключении Wi-Fi, метаданных сети и списке видимых сетей.
 class WifiStatusInfo {
   const WifiStatusInfo({
     this.ssid = '',
+    this.bssid = '',
+    this.networkType = '',
+    this.isExpensive = false,
+    this.isConstrained = false,
     this.isWifi = false,
     this.hasPermission = false,
     this.locationEnabled = true,
@@ -652,6 +699,10 @@ class WifiStatusInfo {
   });
 
   final String ssid;
+  final String bssid;
+  final String networkType;
+  final bool isExpensive;
+  final bool isConstrained;
   final bool isWifi;
   final bool hasPermission;
   final bool locationEnabled;

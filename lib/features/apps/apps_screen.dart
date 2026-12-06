@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
+import '../../core/app_controller.dart';
 import '../../core/models/app_rules.dart';
+import '../../core/models/runtime_config.dart';
 import '../../core/services/core_bridge.dart';
 
 /// Экран приложений: раздельное туннелирование по приложениям с иконками и шаблонами.
@@ -132,6 +134,14 @@ class _AppsScreenState extends State<AppsScreen> {
                       ),
                       const SizedBox(width: 6),
                       ActionChip(
+                        avatar: Icon(Icons.pattern, size: 15, color: tokens.accent),
+                        label: const Text('По RegExp пакета',
+                            style: TextStyle(fontSize: 11.5)),
+                        onPressed: () =>
+                            _showAddPackageRegexDialog(context, controller),
+                      ),
+                      const SizedBox(width: 6),
+                      ActionChip(
                         avatar: Icon(Icons.bolt_outlined,
                             size: 15, color: const Color(0xFFFF8C00)),
                         label: const Text('YouTube / Discord → Desync',
@@ -205,6 +215,36 @@ class _AppsScreenState extends State<AppsScreen> {
             ),
           ),
           const SizedBox(height: Space.sm),
+          Builder(
+            builder: (context) {
+              final pkgRegexRules = controller.settings.customRules
+                  .where((r) => r.type == 'package_name_regex')
+                  .toList(growable: false);
+              if (pkgRegexRules.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.sm),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final rule in pkgRegexRules)
+                      InputChip(
+                        label: Text(
+                          '${rule.value} -> ${rule.action}',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                        selected: rule.enabled,
+                        onSelected: (_) => controller.toggleCustomRule(rule.id),
+                        onDeleted: () => controller.removeCustomRule(rule.id),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
@@ -504,4 +544,72 @@ class _RouteChip extends StatelessWidget {
       ),
     );
   }
+}
+
+Future<void> _showAddPackageRegexDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  final patternCtrl = TextEditingController();
+  var action = 'proxy';
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setLocal) => AlertDialog(
+        title: const Text('RegExp-правило для пакетов'),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: patternCtrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Шаблон package_name_regex',
+                  hintText: r'^com\.google\..*',
+                ),
+              ),
+              const SizedBox(height: Space.md),
+              DropdownButtonFormField<String>(
+                isExpanded: true,
+                initialValue: action,
+                decoration: const InputDecoration(labelText: 'Маршрут'),
+                items: const [
+                  DropdownMenuItem(value: 'proxy', child: Text('Прокси')),
+                  DropdownMenuItem(value: 'direct', child: Text('Напрямую')),
+                  DropdownMenuItem(value: 'desync', child: Text('Desync')),
+                  DropdownMenuItem(value: 'block', child: Text('Блокировать')),
+                ],
+                onChanged: (v) => setLocal(() => action = v ?? action),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              final pattern = patternCtrl.text.trim();
+              if (pattern.isEmpty) return;
+              Navigator.pop(ctx);
+              await controller.addCustomRule(
+                CustomRule(
+                  id: 'cr-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}',
+                  type: 'package_name_regex',
+                  value: pattern,
+                  action: action,
+                ),
+              );
+            },
+            child: const Text('Добавить'),
+          ),
+        ],
+      ),
+    ),
+  );
+  patternCtrl.dispose();
 }

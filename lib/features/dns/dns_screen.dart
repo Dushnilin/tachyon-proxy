@@ -76,6 +76,46 @@ class DnsScreen extends StatelessWidget {
                   ),
                 ),
                 const Hairline(),
+                SwitchRow(
+                  title: 'Оптимистичный кэш (optimistic)',
+                  subtitle:
+                      'Мгновенно отдаёт просроченный ответ из кэша и обновляет его в фоне',
+                  value: dns.optimistic,
+                  onChanged: (value) => controller.setDns(
+                    dns.copyWith(optimistic: value),
+                  ),
+                ),
+                const Hairline(),
+                SwitchRow(
+                  title: 'Резерв кэша при сбое (serve_stale)',
+                  subtitle:
+                      'Использует кэшированный IP при временной недоступности резолвера',
+                  value: dns.serveStale,
+                  onChanged: (value) => controller.setDns(
+                    dns.copyWith(serveStale: value),
+                  ),
+                ),
+                const Hairline(),
+                SwitchRow(
+                  title: 'Хранить RDRC-таблицу (store_rdrc)',
+                  subtitle:
+                      'Запоминает в cache.db домены, потребовавшие перенаправления DNS',
+                  value: dns.storeRdrc,
+                  onChanged: (value) => controller.setDns(
+                    dns.copyWith(storeRdrc: value),
+                  ),
+                ),
+                const Hairline(),
+                SwitchRow(
+                  title: 'Защита ответа DNS (match_response)',
+                  subtitle:
+                      'Проверяет прямой DNS-ответ и переотправляет на защищённый сервер при подмене или NXDOMAIN',
+                  value: dns.matchResponseFallback,
+                  onChanged: (value) => controller.setDns(
+                    dns.copyWith(matchResponseFallback: value),
+                  ),
+                ),
+                const Hairline(),
                 const SizedBox(height: Space.sm),
                 Text(
                   'Стратегия адресов (DNS Strategy)',
@@ -259,8 +299,104 @@ class DnsScreen extends StatelessWidget {
               ],
             ),
           ),
+          const SizedBox(height: Space.xl),
+          const SectionLabel('Корпоративный Split-DNS (OpenVPN / OpenConnect)'),
+          HairlineCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Указанные внутренние домены будут разрешаться через DNS активного корпоративного туннеля OpenVPN или OpenConnect.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                if (dns.corpDomains.isNotEmpty) ...[
+                  const SizedBox(height: Space.sm),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final dom in dns.corpDomains)
+                        InputChip(
+                          label: Text(
+                            dom,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                          onDeleted: () => controller.setDns(
+                            dns.copyWith(
+                              corpDomains: dns.corpDomains
+                                  .where((d) => d != dom)
+                                  .toList(growable: false),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: Space.md),
+                _AddCorpDomainRow(controller: controller),
+              ],
+            ),
+          ),
         ],
       ),
+    );
+  }
+}
+
+class _AddCorpDomainRow extends StatefulWidget {
+  const _AddCorpDomainRow({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_AddCorpDomainRow> createState() => _AddCorpDomainRowState();
+}
+
+class _AddCorpDomainRowState extends State<_AddCorpDomainRow> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final clean = _ctrl.text.trim().toLowerCase().replaceFirst(RegExp(r'^\.+'), '');
+    if (clean.isEmpty) return;
+    final dns = widget.controller.settings.dns;
+    if (!dns.corpDomains.contains(clean)) {
+      widget.controller.setDns(
+        dns.copyWith(corpDomains: [...dns.corpDomains, clean]),
+      );
+    }
+    _ctrl.clear();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: _ctrl,
+            decoration: const InputDecoration(
+              isDense: true,
+              hintText: 'corp.local, internal.company',
+              labelText: 'Доменный суффикс',
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ),
+        const SizedBox(width: Space.sm),
+        FilledButton.tonal(
+          onPressed: _submit,
+          child: const Text('Добавить'),
+        ),
+      ],
     );
   }
 }

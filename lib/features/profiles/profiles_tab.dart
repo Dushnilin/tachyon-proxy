@@ -1405,9 +1405,10 @@ class _ProfilesTabState extends State<ProfilesTab> {
 
     // OpenConnect
     final rawOcFlavor = (edit?.extra['flavor'] ?? 'anyconnect').toString().trim().toLowerCase();
-    var ocFlavor = const {'anyconnect', 'gp', 'nc', 'f5', 'fortinet', 'pulse'}
-            .contains(rawOcFlavor)
-        ? rawOcFlavor
+    final normalizedOcFlavor = rawOcFlavor == 'gp' ? 'globalprotect' : rawOcFlavor;
+    var ocFlavor = const {'anyconnect', 'globalprotect', 'nc', 'f5', 'fortinet', 'pulse'}
+            .contains(normalizedOcFlavor)
+        ? normalizedOcFlavor
         : 'anyconnect';
     final ocCookie = TextEditingController(text: (edit?.extra['cookie'] ?? '').toString());
     final ocUrlPath = TextEditingController(text: (edit?.extra['urlpath'] ?? '').toString());
@@ -2249,7 +2250,7 @@ class _ProfilesTabState extends State<ProfilesTab> {
                           decoration: const InputDecoration(labelText: 'Профиль шлюза (Flavor)'),
                           items: const [
                             DropdownMenuItem(value: 'anyconnect', child: Text('Cisco AnyConnect')),
-                            DropdownMenuItem(value: 'gp', child: Text('GlobalProtect')),
+                            DropdownMenuItem(value: 'globalprotect', child: Text('GlobalProtect')),
                             DropdownMenuItem(value: 'pulse', child: Text('Pulse Secure / Ivanti')),
                             DropdownMenuItem(value: 'fortinet', child: Text('Fortinet SSL VPN')),
                             DropdownMenuItem(value: 'nc', child: Text('Juniper Network Connect')),

@@ -152,6 +152,10 @@ class AppSettings {
     this.proxyTlsFragment = false,
     this.homeWifiMode = false,
     this.trustedWifiSsids = const [],
+    this.trustedWifiBssids = const [],
+    this.trustedWifiDirectRule = false,
+    this.directOnExpensive = false,
+    this.directOnConstrained = false,
     this.balancer = const BalancerSettings(),
     this.wifiProfileId = '',
     this.cellularProfileId = '',
@@ -237,6 +241,18 @@ class AppSettings {
 
   /// Список SSID доверенных Wi-Fi сетей (дом, офис, работа и т.д.).
   final List<String> trustedWifiSsids;
+
+  /// Список BSSID (MAC точек доступа) доверенных Wi-Fi сетей.
+  final List<String> trustedWifiBssids;
+
+  /// Направлять трафик доверенных Wi-Fi сетей в `direct` внутри ядра (без паузы туннеля).
+  final bool trustedWifiDirectRule;
+
+  /// Автоматически направлять трафик в `direct` в лимитных сетях (`network_is_expensive`).
+  final bool directOnExpensive;
+
+  /// Автоматически направлять трафик в `direct` в режиме экономии трафика ОС (`network_is_constrained`).
+  final bool directOnConstrained;
 
   /// Настройки нативного балансировщика `urltest` в `tachyon-core` 0.3.9+.
   final BalancerSettings balancer;
@@ -412,6 +428,10 @@ class AppSettings {
     bool? proxyTlsFragment,
     bool? homeWifiMode,
     List<String>? trustedWifiSsids,
+    List<String>? trustedWifiBssids,
+    bool? trustedWifiDirectRule,
+    bool? directOnExpensive,
+    bool? directOnConstrained,
     BalancerSettings? balancer,
     String? wifiProfileId,
     String? cellularProfileId,
@@ -451,6 +471,10 @@ class AppSettings {
       proxyTlsFragment: proxyTlsFragment ?? this.proxyTlsFragment,
       homeWifiMode: homeWifiMode ?? this.homeWifiMode,
       trustedWifiSsids: trustedWifiSsids ?? this.trustedWifiSsids,
+      trustedWifiBssids: trustedWifiBssids ?? this.trustedWifiBssids,
+      trustedWifiDirectRule: trustedWifiDirectRule ?? this.trustedWifiDirectRule,
+      directOnExpensive: directOnExpensive ?? this.directOnExpensive,
+      directOnConstrained: directOnConstrained ?? this.directOnConstrained,
       balancer: balancer ?? this.balancer,
       wifiProfileId: wifiProfileId ?? this.wifiProfileId,
       cellularProfileId: cellularProfileId ?? this.cellularProfileId,
@@ -494,6 +518,10 @@ class AppSettings {
         'proxyTlsFragment': proxyTlsFragment,
         'homeWifiMode': homeWifiMode,
         'trustedWifiSsids': trustedWifiSsids,
+        if (trustedWifiBssids.isNotEmpty) 'trustedWifiBssids': trustedWifiBssids,
+        'trustedWifiDirectRule': trustedWifiDirectRule,
+        'directOnExpensive': directOnExpensive,
+        'directOnConstrained': directOnConstrained,
         'balancer': balancer.toJson(),
         if (wifiProfileId.isNotEmpty) 'wifiProfileId': wifiProfileId,
         if (cellularProfileId.isNotEmpty) 'cellularProfileId': cellularProfileId,
@@ -580,6 +608,13 @@ class AppSettings {
           .map((item) => item.toString().trim())
           .where((item) => item.isNotEmpty)
           .toList(growable: false),
+      trustedWifiBssids: ((json['trustedWifiBssids'] as List?) ?? const [])
+          .map((item) => item.toString().trim().toLowerCase())
+          .where((item) => item.isNotEmpty)
+          .toList(growable: false),
+      trustedWifiDirectRule: json['trustedWifiDirectRule'] == true,
+      directOnExpensive: json['directOnExpensive'] == true,
+      directOnConstrained: json['directOnConstrained'] == true,
       balancer: json['balancer'] is Map<String, dynamic>
           ? BalancerSettings.fromJson(json['balancer'] as Map<String, dynamic>)
           : const BalancerSettings(),

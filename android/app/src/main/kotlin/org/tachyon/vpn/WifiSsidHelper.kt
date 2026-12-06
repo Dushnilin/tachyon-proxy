@@ -361,6 +361,137 @@ object WifiSsidHelper {
     }
 
     /**
+     * Возвращает BSSID (MAC точки доступа в нижнем регистре) текущего Wi-Fi подключения
+     * или пустую строку, если Wi-Fi отключён либо система скрыла BSSID.
+     */
+    @Suppress("DEPRECATION", "MissingPermission")
+    fun getCurrentWifiBssid(context: Context): String {
+        ensureRegistered(context)
+        if (!isWifiConnected(context)) {
+            cachedCallbackBssid = ""
+            return ""
+        }
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    ) {
+                        val info = caps.transportInfo as? WifiInfo
+                        val bssid = cleanBssid(info?.bssid)
+                        if (bssid.isNotEmpty()) {
+                            cachedCallbackBssid = bssid
+                            return bssid
+                        }
+                    }
+                }
+            }
+            val wm = context.applicationContext.getSystemService(WifiManager::class.java)
+            val conn = runCatching { wm?.connectionInfo }.getOrNull()
+            val connBssid = cleanBssid(conn?.bssid)
+            if (connBssid.isNotEmpty()) {
+                cachedCallbackBssid = connBssid
+                return connBssid
+            }
+            cachedCallbackBssid
+        } catch (_: Throwable) {
+            cachedCallbackBssid
+        }
+    }
+
+    /**
+     * Собирает текущее состояние физической сети для правил маршрутизации ядра.
+     */
+    @Suppress("DEPRECATION")
+    fun collectNetworkState(context: Context): Map<String, Any> {
+        ensureRegistered(context)
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        var selectedCaps: NetworkCapabilities? = null
+        if (cm != null) {
+            val active = cm.activeNetwork
+            if (active != null) {
+                val caps = cm.getNetworkCapabilities(active)
+                if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    selectedCaps = caps
+                }
+            }
+            if (selectedCaps == null) {
+                var fallbackEthernet: NetworkCapabilities? = null
+                var fallbackCellular: NetworkCapabilities? = null
+                var fallbackOther: NetworkCapabilities? = null
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
+                            selectedCaps = caps
+                            break
+                        }
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> {
+                            if (fallbackEthernet == null) fallbackEthernet = caps
+                        }
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                            if (fallbackCellular == null) fallbackCellular = caps
+                        }
+                        else -> if (fallbackOther == null) fallbackOther = caps
+                    }
+                }
+                if (selectedCaps == null) {
+                    selectedCaps = fallbackEthernet ?: fallbackCellular ?: fallbackOther
+                }
+            }
+        }
+
+        val networkType = when {
+            selectedCaps == null -> if (isWifiConnected(context)) "wifi" else "other"
+            selectedCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            selectedCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            selectedCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            else -> "other"
+        }
+
+        val isExpensive = if (selectedCaps != null) {
+            val notMetered = selectedCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val tempNotMetered = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                selectedCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED)
+            !(notMetered || tempNotMetered)
+        } else {
+            networkType == "cellular"
+        }
+
+        val dataSaver = cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        val capRestricted = selectedCaps != null &&
+            !selectedCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+        val isConstrained = dataSaver || capRestricted
+
+        val ssid = if (networkType == "wifi") getCurrentWifiSsid(context) else ""
+        val bssid = if (networkType == "wifi") getCurrentWifiBssid(context) else ""
+
+        return mapOf(
+            "network_type" to networkType,
+            "wifi_ssid" to ssid,
+            "wifi_bssid" to bssid,
+            "network_is_expensive" to isExpensive,
+            "network_is_constrained" to isConstrained,
+        )
+    }
+
+    fun collectNetworkStateJson(context: Context): String {
+        val state = collectNetworkState(context)
+        return JSONObject().apply {
+            put("network_type", state["network_type"] ?: "other")
+            put("wifi_ssid", state["wifi_ssid"] ?: "")
+            put("wifi_bssid", state["wifi_bssid"] ?: "")
+            put("network_is_expensive", state["network_is_expensive"] == true)
+            put("network_is_constrained", state["network_is_constrained"] == true)
+        }.toString()
+    }
+
+    /**
      * Возвращает список видимых рядом Wi-Fi сетей (отсортированных по уровню сигнала),
      * включая текущую подключённую сеть первой в списке.
      */

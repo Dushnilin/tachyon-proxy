@@ -2343,8 +2343,9 @@ class LinkParser {
       }
     }
 
+    final rawFlavor = (query['flavor'] ?? 'anyconnect').trim().toLowerCase();
     final extra = <String, dynamic>{
-      'flavor': query['flavor'] ?? 'anyconnect',
+      'flavor': rawFlavor.isEmpty ? 'anyconnect' : rawFlavor,
       if (username.isNotEmpty) 'username': username,
       if (cookie.isNotEmpty) 'cookie': cookie,
       if ((query['urlpath'] ?? '').isNotEmpty) 'urlpath': query['urlpath'],
@@ -4595,12 +4596,13 @@ class LinkParser {
       case 'openconnect':
       case 'anyconnect':
         final tls = buildTls(true);
+        final rawOcFlavor = (p['flavor'] ?? 'anyconnect').toString().trim().toLowerCase();
         out = {
           'type': 'openconnect',
           'tag': tag,
           'server': server,
           'server_port': port,
-          'flavor': (p['flavor'] ?? 'anyconnect').toString(),
+          'flavor': rawOcFlavor.isEmpty ? 'anyconnect' : rawOcFlavor,
           if (p['username'] != null) 'username': p['username'].toString(),
           if (p['password'] != null) 'password': p['password'].toString(),
           if (p['cookie'] != null) 'cookie': p['cookie'].toString(),

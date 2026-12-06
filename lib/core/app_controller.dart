@@ -30,11 +30,13 @@ class AppController extends ChangeNotifier {
     required this.store,
     required this.bridge,
     required this.lists,
+    this.clashApiBase = 'http://127.0.0.1:19090',
   });
 
   final SettingsStore store;
   final CoreBridge bridge;
   final ListsRepository lists;
+  final String clashApiBase;
 
   AppSettings _settings = const AppSettings();
   TunnelState _tunnel = const TunnelState();
@@ -49,8 +51,16 @@ class AppController extends ChangeNotifier {
   /// Статистика трафика от ядра.
   TrafficStats? _traffic;
 
-  /// Таймер опроса: трафик меняется во время сессии, опрос раз в две секунды.
+  /// Таймер фоновых проверок (редкий, 10 с); живая скорость идёт через WebSocket `/traffic`.
   Timer? _trafficTimer;
+  WebSocket? _trafficWs;
+  StreamSubscription<dynamic>? _trafficWsSub;
+  Timer? _trafficWsReconnectTimer;
+  bool _trafficWsConnecting = false;
+
+  /// Активный режим Clash API (`rule`, `global`, `direct` или пользовательский slug).
+  String _clashMode = 'rule';
+  List<String> _clashModeList = const ['rule', 'global', 'direct'];
 
   /// Текст последней ошибки действия (импорт, скачивание, запуск).
   String _lastError = '';
@@ -141,8 +151,12 @@ class AppController extends ChangeNotifier {
   bool _pollingTrafficInFlight = false;
   int _trafficPollGeneration = 0;
 
-  /// Состояние подключённого Wi-Fi и режима «Домашний интернет».
+  /// Состояние подключённого Wi-Fi, метаданных физической сети и режима «Домашний интернет».
   String _currentWifiSsid = '';
+  String _currentWifiBssid = '';
+  bool _isNetworkExpensive = false;
+  bool _isNetworkConstrained = false;
+  String _lastPushedNetSignature = '';
   bool _isWifiConnected = false;
   bool _hasWifiPermission = false;
   bool _wifiLocationEnabled = true;
@@ -243,15 +257,26 @@ class AppController extends ChangeNotifier {
       _serviceServerPings[serviceId]?[profileId] ?? _pings[profileId];
   String get activeNetworkType => _lastNetType;
   String get currentWifiSsid => _currentWifiSsid;
+  String get currentWifiBssid => _currentWifiBssid;
+  bool get isNetworkExpensive => _isNetworkExpensive;
+  bool get isNetworkConstrained => _isNetworkConstrained;
+  String get clashMode => _clashMode;
+  List<String> get clashModeList => _clashModeList;
   bool get isWifiConnected => _isWifiConnected;
   bool get hasWifiPermission => _hasWifiPermission;
   bool get wifiLocationEnabled => _wifiLocationEnabled;
   List<String> get nearbyWifiSsids => _nearbyWifiSsids;
-  bool get isCurrentWifiTrusted =>
-      _currentWifiSsid.isNotEmpty &&
-      _settings.trustedWifiSsids.any(
-        (s) => s.trim().toLowerCase() == _currentWifiSsid.trim().toLowerCase(),
-      );
+  bool get isCurrentWifiTrusted {
+    final ssidMatch = _currentWifiSsid.isNotEmpty &&
+        _settings.trustedWifiSsids.any(
+          (s) => s.trim().toLowerCase() == _currentWifiSsid.trim().toLowerCase(),
+        );
+    final bssidMatch = _currentWifiBssid.isNotEmpty &&
+        _settings.trustedWifiBssids.any(
+          (b) => b.trim().toLowerCase() == _currentWifiBssid.trim().toLowerCase(),
+        );
+    return ssidMatch || bssidMatch;
+  }
   bool get checkingUpdates => _checkingUpdates;
   bool get updatingEngine => _updatingEngine;
   bool get updatingApp => _updatingApp;
@@ -435,6 +460,7 @@ class AppController extends ChangeNotifier {
     // Фоновое обновление: подписки без серверов, список устарел или резолверы ещё не проверены.
     unawaited(_refreshStale());
     unawaited(refreshWifiInfo());
+    unawaited(syncUidPackagesToCore());
     unawaited(_checkNetworkDesyncProfile(forceCheck: true));
   }
 
@@ -2518,13 +2544,106 @@ class AppController extends ChangeNotifier {
     await _update(_settings.copyWith(logLevel: level));
   }
 
-  /// Меняет режим маршрутизации.
+  /// Меняет режим маршрутизации (по возможности мгновенно через Clash API `PATCH /configs`, без рестарта ядра).
   Future<void> setRoutingMode(RoutingMode mode) async {
-    final changed = _settings.routingMode != mode;
+    final prevMode = _settings.routingMode;
+    final changed = prevMode != mode;
     await _update(_settings.copyWith(routingMode: mode));
-    if (changed && _tunnel.status.isActive) {
+    if (!changed) return;
+
+    final targetClashMode = switch (mode) {
+      RoutingMode.global => 'global',
+      RoutingMode.bypass => 'direct',
+      RoutingMode.rules => 'rule',
+      RoutingMode.desync => 'rule',
+    };
+    if (_tunnel.status.isActive &&
+        prevMode != RoutingMode.desync &&
+        mode != RoutingMode.desync) {
+      final switched = await setClashMode(
+        targetClashMode,
+        persistRoutingMode: false,
+      );
+      if (switched) return;
+    }
+    if (_tunnel.status.isActive) {
       await _restartActiveTunnel();
     }
+  }
+
+  /// Читает активный `mode` и доступный список `mode-list` из `GET /configs`.
+  Future<void> refreshClashConfigs() async {
+    if (!_tunnel.status.isActive) return;
+    final res = await _clashApiJson('GET', '/configs');
+    if (res == null) return;
+    var changed = false;
+    final mode = (res['mode'] ?? '').toString().trim().toLowerCase();
+    if (mode.isNotEmpty && mode != _clashMode) {
+      _clashMode = mode;
+      changed = true;
+    }
+    final rawModes = res['mode-list'];
+    if (rawModes is List) {
+      final list = <String>[];
+      final seen = <String>{};
+      for (final item in rawModes) {
+        final slug = item.toString().trim().toLowerCase();
+        if (slug.isNotEmpty && seen.add(slug)) {
+          list.add(slug);
+        }
+      }
+      if (list.isNotEmpty && !_listEquals(list, _clashModeList)) {
+        _clashModeList = list;
+        changed = true;
+      }
+    }
+    if (changed) {
+      notifyListeners();
+    }
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// Быстро переключает `clash_mode` через `PATCH /configs {"mode": ...}` без перезапуска ядра.
+  Future<bool> setClashMode(
+    String mode, {
+    bool persistRoutingMode = true,
+  }) async {
+    final clean = mode.trim().toLowerCase();
+    if (clean.isEmpty) return false;
+    if (_tunnel.status.isActive) {
+      final ok = await _clashApiJson(
+            'PATCH',
+            '/configs',
+            body: <String, dynamic>{'mode': clean},
+          ) !=
+          null;
+      if (!ok) return false;
+    }
+    _clashMode = clean;
+    if (!_clashModeList.contains(clean)) {
+      _clashModeList = [..._clashModeList, clean];
+    }
+    if (persistRoutingMode) {
+      final mapped = switch (clean) {
+        'global' => RoutingMode.global,
+        'direct' => RoutingMode.bypass,
+        'rule' => RoutingMode.rules,
+        _ => null,
+      };
+      if (mapped != null && _settings.routingMode != mapped) {
+        await _update(_settings.copyWith(routingMode: mapped));
+        return true;
+      }
+    }
+    notifyListeners();
+    return true;
   }
 
   /// Назначает встроенному сервису (YouTube, Discord и др.) конкретный маршрут:
@@ -2710,6 +2829,11 @@ class AppController extends ChangeNotifier {
       proxyTlsFragment: _settings.proxyTlsFragment,
       balancer: _settings.balancer,
       activeNetworkType: _lastNetType,
+      trustedWifiSsids: _settings.trustedWifiSsids,
+      trustedWifiBssids: _settings.trustedWifiBssids,
+      trustedWifiDirectRule: _settings.trustedWifiDirectRule,
+      directOnExpensive: _settings.directOnExpensive,
+      directOnConstrained: _settings.directOnConstrained,
     );
   }
 
@@ -2778,6 +2902,8 @@ class AppController extends ChangeNotifier {
     notifyListeners();
 
     await detectUpstreamFakeIp();
+    unawaited(syncUidPackagesToCore());
+    unawaited(_pushLiveNetworkStateToCore(force: true));
 
     final error = await bridge.start(
       config.encode(
@@ -2820,9 +2946,16 @@ class AppController extends ChangeNotifier {
         startedAt: _tunnel.startedAt ?? DateTime.now(),
       );
       unawaited(_pollTrafficOnce());
+      if (_trafficTimer != null) {
+        unawaited(_connectTrafficWs());
+      }
+      unawaited(refreshClashConfigs());
+      unawaited(_pushLiveNetworkStateToCore(force: true));
+      unawaited(syncUidPackagesToCore());
       unawaited(refreshExitGeo());
     } else {
       if (!state.status.isActive) {
+        _closeTrafficWs();
         _exitIp = '';
         _exitCountry = '';
         _exitCity = '';
@@ -2832,6 +2965,11 @@ class AppController extends ChangeNotifier {
         _activeBalancerWinner = null;
         _nodeTelemetry.clear();
         _lastTunnelNetType = '';
+        _clashMode = switch (_settings.routingMode) {
+          RoutingMode.global => 'global',
+          RoutingMode.bypass => 'direct',
+          RoutingMode.rules || RoutingMode.desync => 'rule',
+        };
       }
       _tunnel = _withServer(state);
     }
@@ -2954,20 +3092,23 @@ class AppController extends ChangeNotifier {
       if (pollGen != _trafficPollGeneration) return;
       final now = DateTime.now();
       if (next != null) {
-        final dtMs = _prevTrafficAt == null
-            ? 2000
-            : now.difference(_prevTrafficAt!).inMilliseconds.clamp(250, 10000);
-        final du = next.up - _prevUp;
-        final dd = next.down - _prevDown;
-        _upSpeed = du > 0 ? (du * 1000 ~/ dtMs) : 0;
-        _downSpeed = dd > 0 ? (dd * 1000 ~/ dtMs) : 0;
+        final wsLive = _trafficWs != null;
+        if (!wsLive) {
+          final dtMs = _prevTrafficAt == null
+              ? 2000
+              : now.difference(_prevTrafficAt!).inMilliseconds.clamp(250, 10000);
+          final du = next.up - _prevUp;
+          final dd = next.down - _prevDown;
+          _upSpeed = du > 0 ? (du * 1000 ~/ dtMs) : 0;
+          _downSpeed = dd > 0 ? (dd * 1000 ~/ dtMs) : 0;
+          if (_downHistory.length >= 24) _downHistory.removeAt(0);
+          _downHistory.add(_downSpeed);
+          if (_upHistory.length >= 24) _upHistory.removeAt(0);
+          _upHistory.add(_upSpeed);
+        }
         _prevUp = next.up;
         _prevDown = next.down;
         _prevTrafficAt = now;
-        if (_downHistory.length >= 24) _downHistory.removeAt(0);
-        _downHistory.add(_downSpeed);
-        if (_upHistory.length >= 24) _upHistory.removeAt(0);
-        _upHistory.add(_upSpeed);
       } else {
         _upSpeed = 0;
         _downSpeed = 0;
@@ -2991,31 +3132,27 @@ class AppController extends ChangeNotifier {
       _pollTickCount++;
 
       // Автоматическое переключение профиля/списка серверов и рецепта Desync при смене Wi-Fi <-> Мобильная сеть
-      if ((_settings.perNetworkDesync ||
-              _settings.wifiProfileId.isNotEmpty ||
-              _settings.cellularProfileId.isNotEmpty ||
-              _hasNetworkScopedNodes) &&
-          _pollTickCount % 3 == 0) {
+      if (_settings.perNetworkDesync ||
+          _settings.wifiProfileId.isNotEmpty ||
+          _settings.cellularProfileId.isNotEmpty ||
+          _hasNetworkScopedNodes) {
         unawaited(_checkNetworkDesyncProfile());
       }
 
-      // Опрос текущего Wi-Fi и состояния «Домашний интернет»
-      if (_pollTickCount % 2 == 0) {
-        unawaited(refreshWifiInfo());
-      }
+      // Опрос текущего Wi-Fi, метаданных физической сети и состояния «Домашний интернет»
+      unawaited(refreshWifiInfo());
 
-      // Периодическая проверка расписания автообновления подписок (раз в минуту)
-      if (_pollTickCount % 30 == 0) {
+      // Периодическая проверка расписания автообновления подписок (раз в минуту при 10-с тике)
+      if (_pollTickCount % 6 == 0) {
         unawaited(_checkScheduledSubAutoUpdate());
       }
 
-      // Watchdog / Smart Failover: раз в 16 сек при отсутствии входящего трафика проверяет живой отклик
-      // туннеля и автоматически переподключает сессию после перезагрузки роутера/сервера
+      // Watchdog / Smart Failover: проверка отклика при застое трафика (раз в 20 с)
       if (_tunnel.status.isActive &&
           _settings.routingMode != RoutingMode.desync &&
           _downSpeed == 0 &&
           _upSpeed < 2048 &&
-          _pollTickCount % 8 == 0) {
+          _pollTickCount % 2 == 0) {
         unawaited(_runFailoverCheck());
       }
 
@@ -3672,20 +3809,124 @@ class AppController extends ChangeNotifier {
     await _checkNetworkDesyncProfile(forceCheck: true);
   }
 
-  /// Начинает опрос статистики трафика.
+  Uri _clashHttpUri(String path) {
+    final base = Uri.parse(clashApiBase);
+    final raw = path.startsWith('/') ? path : '/$path';
+    final qIdx = raw.indexOf('?');
+    if (qIdx >= 0) {
+      return base.replace(
+        path: raw.substring(0, qIdx),
+        query: raw.substring(qIdx + 1),
+      );
+    }
+    return base.replace(path: raw, query: null);
+  }
+
+  Uri _clashWsUri(String path) {
+    final httpUri = _clashHttpUri(path);
+    return httpUri.replace(
+      scheme: httpUri.scheme == 'https' ? 'wss' : 'ws',
+    );
+  }
+
+  /// Запускает WebSocket `/traffic` (вместо частого поллинга) + редкий фоновый опрос состояния.
   void startTrafficPolling() {
     stopTrafficPolling();
     _trafficPollGeneration++;
     unawaited(_pollTrafficOnce());
-    _trafficTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+    if (_tunnel.status.isActive) {
+      unawaited(_connectTrafficWs());
+    }
+    _trafficTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_tunnel.status.isActive && _trafficWs == null) {
+        unawaited(_connectTrafficWs());
+      }
       unawaited(_pollTrafficOnce());
     });
   }
 
-  /// Останавливает опрос статистики.
+  Future<void> _connectTrafficWs() async {
+    if (_trafficWsConnecting || _trafficWs != null || !_tunnel.status.isActive) {
+      return;
+    }
+    _trafficWsConnecting = true;
+    final gen = _trafficPollGeneration;
+    try {
+      final ws = await WebSocket.connect(
+        _clashWsUri('/traffic').toString(),
+      ).timeout(const Duration(seconds: 3));
+      if (gen != _trafficPollGeneration || !_tunnel.status.isActive) {
+        await ws.close();
+        return;
+      }
+      _trafficWs = ws;
+      _trafficWsSub = ws.listen(
+        (raw) {
+          if (gen != _trafficPollGeneration || raw is! String) return;
+          try {
+            final decoded = jsonDecode(raw);
+            if (decoded is! Map) return;
+            final up = (decoded['up'] as num?)?.toInt() ?? 0;
+            final down = (decoded['down'] as num?)?.toInt() ?? 0;
+            _upSpeed = up < 0 ? 0 : up;
+            _downSpeed = down < 0 ? 0 : down;
+            if (_downHistory.length >= 24) _downHistory.removeAt(0);
+            _downHistory.add(_downSpeed);
+            if (_upHistory.length >= 24) _upHistory.removeAt(0);
+            _upHistory.add(_upSpeed);
+            final prev = _traffic;
+            _traffic = TrafficStats(
+              running: prev?.running ?? true,
+              up: (prev?.up ?? 0) + _upSpeed,
+              down: (prev?.down ?? 0) + _downSpeed,
+              connections: prev?.connections ?? 0,
+              balancer: prev?.balancer,
+            );
+            _prevUp = _traffic!.up;
+            _prevDown = _traffic!.down;
+            _prevTrafficAt = DateTime.now();
+            trafficRevision.value++;
+          } catch (_) {}
+        },
+        onError: (_) => _scheduleTrafficWsReconnect(gen),
+        onDone: () => _scheduleTrafficWsReconnect(gen),
+        cancelOnError: true,
+      );
+    } catch (_) {
+      _scheduleTrafficWsReconnect(gen);
+    } finally {
+      _trafficWsConnecting = false;
+    }
+  }
+
+  void _scheduleTrafficWsReconnect(int gen) {
+    _closeTrafficWs();
+    if (gen != _trafficPollGeneration || !_tunnel.status.isActive) return;
+    _trafficWsReconnectTimer?.cancel();
+    _trafficWsReconnectTimer = Timer(const Duration(seconds: 3), () {
+      if (gen == _trafficPollGeneration && _tunnel.status.isActive) {
+        unawaited(_connectTrafficWs());
+      }
+    });
+  }
+
+  void _closeTrafficWs() {
+    _trafficWsReconnectTimer?.cancel();
+    _trafficWsReconnectTimer = null;
+    _trafficWsSub?.cancel();
+    _trafficWsSub = null;
+    final ws = _trafficWs;
+    _trafficWs = null;
+    if (ws != null) {
+      unawaited(ws.close().catchError((_) {}));
+    }
+  }
+
+  /// Останавливает поток и фоновый опрос статистики.
   void stopTrafficPolling() {
     _trafficPollGeneration++;
     _pollingTrafficInFlight = false;
+    _closeTrafficWs();
     _trafficTimer?.cancel();
     _trafficTimer = null;
     _upSpeed = 0;
@@ -4347,21 +4588,41 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Обновляет данные о текущем Wi-Fi SSID, разрешениях и списке сетей вокруг.
+  /// Обновляет данные о текущем Wi-Fi SSID/BSSID, метаданных сети, разрешениях и списке сетей вокруг.
   Future<void> refreshWifiInfo({bool requestPermission = false}) async {
     try {
       if (requestPermission) {
         await bridge.requestWifiPermission();
       }
       final info = await bridge.wifiInfo();
-      final ssidOrNetChanged =
-          _currentWifiSsid != info.ssid || _isWifiConnected != info.isWifi;
+      final resolvedNetType = info.networkType.isNotEmpty
+          ? info.networkType
+          : (_lastNetType.isNotEmpty
+              ? _lastNetType
+              : (info.isWifi ? 'wifi' : 'other'));
+      final coreNetType = (resolvedNetType == 'wifi' ||
+              resolvedNetType == 'cellular' ||
+              resolvedNetType == 'ethernet')
+          ? resolvedNetType
+          : 'other';
+      final ssidOrNetChanged = _currentWifiSsid != info.ssid ||
+          _currentWifiBssid != info.bssid ||
+          _isWifiConnected != info.isWifi ||
+          _isNetworkExpensive != info.isExpensive ||
+          _isNetworkConstrained != info.isConstrained ||
+          (_lastNetType.isNotEmpty && _lastNetType != coreNetType);
       final changed = ssidOrNetChanged ||
           _hasWifiPermission != info.hasPermission ||
           _wifiLocationEnabled != info.locationEnabled ||
           _nearbyWifiSsids.length != info.nearbySsids.length ||
           _tunnel.pausedWifiSsid != info.pausedWifiSsid;
       _currentWifiSsid = info.ssid;
+      _currentWifiBssid = info.bssid;
+      _isNetworkExpensive = info.isExpensive;
+      _isNetworkConstrained = info.isConstrained;
+      if (info.networkType.isNotEmpty && info.networkType != 'none') {
+        _lastNetType = coreNetType;
+      }
       _isWifiConnected = info.isWifi;
       _hasWifiPermission = info.hasPermission;
       _wifiLocationEnabled = info.locationEnabled;
@@ -4369,6 +4630,7 @@ class AppController extends ChangeNotifier {
       if (_tunnel.pausedWifiSsid != info.pausedWifiSsid) {
         _tunnel = _tunnel.copyWith(pausedWifiSsid: info.pausedWifiSsid);
       }
+      await _pushLiveNetworkStateToCore(force: ssidOrNetChanged);
       if (ssidOrNetChanged && _settings.homeWifiMode) {
         unawaited(
           bridge.recheckHomeWifi(
@@ -4388,6 +4650,91 @@ class AppController extends ChangeNotifier {
         notifyListeners();
       }
     } catch (_) {}
+  }
+
+  /// Отправляет актуальное состояние физической сети в ядро (через JNI/C ABI и `PUT /tachyon/network-state`).
+  Future<void> _pushLiveNetworkStateToCore({bool force = false}) async {
+    final coreType = (_lastNetType == 'wifi' ||
+            _lastNetType == 'cellular' ||
+            _lastNetType == 'ethernet')
+        ? _lastNetType
+        : (_isWifiConnected ? 'wifi' : 'other');
+    final payload = <String, dynamic>{
+      'network_type': coreType,
+      'wifi_ssid': coreType == 'wifi' ? _currentWifiSsid : '',
+      'wifi_bssid': coreType == 'wifi' ? _currentWifiBssid : '',
+      'network_is_expensive': _isNetworkExpensive,
+      'network_is_constrained': _isNetworkConstrained,
+    };
+    final sig = jsonEncode(payload);
+    if (!force && sig == _lastPushedNetSignature) return;
+    _lastPushedNetSignature = sig;
+    unawaited(bridge.setNetworkState(payload));
+    if (_tunnel.status.isActive) {
+      unawaited(_clashApiJson('PUT', '/tachyon/network-state', body: payload));
+    }
+  }
+
+  /// Синхронизирует карту `UID -> package_name` с нативным ядром (`setUidPackages` / `PUT /tachyon/android-packages`).
+  Future<int> syncUidPackagesToCore([Map<String, String>? explicitMap]) async {
+    if (explicitMap != null && explicitMap.isNotEmpty) {
+      final count = await bridge.setUidPackages(explicitMap);
+      if (_tunnel.status.isActive) {
+        unawaited(
+          _clashApiJson('PUT', '/tachyon/android-packages', body: explicitMap),
+        );
+      }
+      return count;
+    }
+    return bridge.setUidPackages();
+  }
+
+  /// Добавляет BSSID (MAC точки доступа) доверенной Wi-Fi сети.
+  Future<void> addTrustedWifiBssid(String rawBssid) async {
+    final clean = rawBssid.trim().toLowerCase();
+    if (clean.isEmpty) return;
+    final exists = _settings.trustedWifiBssids.any(
+      (b) => b.trim().toLowerCase() == clean,
+    );
+    if (exists) return;
+    final next = [..._settings.trustedWifiBssids, clean];
+    await _update(_settings.copyWith(trustedWifiBssids: next));
+    if (_tunnel.status.isActive && _settings.trustedWifiDirectRule) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  /// Удаляет BSSID доверенной Wi-Fi сети.
+  Future<void> removeTrustedWifiBssid(String bssid) async {
+    final target = bssid.trim().toLowerCase();
+    final next = _settings.trustedWifiBssids
+        .where((b) => b.trim().toLowerCase() != target)
+        .toList(growable: false);
+    await _update(_settings.copyWith(trustedWifiBssids: next));
+    if (_tunnel.status.isActive && _settings.trustedWifiDirectRule) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setTrustedWifiDirectRule(bool enabled) async {
+    await _update(_settings.copyWith(trustedWifiDirectRule: enabled));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setDirectOnExpensive(bool enabled) async {
+    await _update(_settings.copyWith(directOnExpensive: enabled));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setDirectOnConstrained(bool enabled) async {
+    await _update(_settings.copyWith(directOnConstrained: enabled));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
   }
 
   /// Открывает системные настройки геолокации (требуется Android для чтения SSID).
@@ -4505,6 +4852,229 @@ class AppController extends ChangeNotifier {
   List<ConnectionEntry> get parsedConnections =>
       _parseConnectionsFromLogs(_logs);
 
+  static List<ConnectionEntry> _parseConnectionsSnapshot(Map<dynamic, dynamic> decoded) {
+    final list = decoded['connections'];
+    if (list is! List) return const [];
+    final result = <ConnectionEntry>[];
+    final seen = <String>{};
+    for (final item in list) {
+      if (item is! Map) continue;
+      final meta = item['metadata'] is Map ? item['metadata'] as Map : const {};
+      final rawHost = (meta['host'] ?? '').toString().trim();
+      final rawIp = (meta['destinationIP'] ?? '').toString().trim();
+      final host = rawHost.isNotEmpty ? rawHost : rawIp;
+      if (host.isEmpty) continue;
+      final rawNet = (meta['network'] ?? 'tcp').toString().trim().toUpperCase();
+      final network = rawNet.isEmpty ? 'TCP' : rawNet;
+      final rawPort = meta['destinationPort'];
+      final port = rawPort is num
+          ? rawPort.toInt()
+          : (int.tryParse(rawPort?.toString() ?? '') ?? 0);
+      final target = '$host:$port';
+      if (!seen.add('$network|$target')) continue;
+      final startRaw = (item['start'] ?? '').toString().trim();
+      final parsedStart = DateTime.tryParse(startRaw);
+      final timestamp = parsedStart != null
+          ? () {
+              final dt = parsedStart.toLocal();
+              return '${dt.hour.toString().padLeft(2, '0')}:'
+                  '${dt.minute.toString().padLeft(2, '0')}:'
+                  '${dt.second.toString().padLeft(2, '0')}';
+            }()
+          : startRaw;
+      final chainsRaw = item['chains'] is List
+          ? (item['chains'] as List).join(' ').toLowerCase()
+          : '';
+      final ruleRaw = (item['rule'] ?? '').toString().toLowerCase();
+      final routeHint = '$chainsRaw $ruleRaw';
+      var route = 'proxy';
+      if (routeHint.contains('hijack-dns') || routeHint.contains('dns')) {
+        route = 'dns';
+      } else if (routeHint.contains('direct')) {
+        route = 'direct';
+      } else if (routeHint.contains('desync')) {
+        route = 'desync';
+      } else if (routeHint.contains('block') || routeHint.contains('reject')) {
+        route = 'block';
+      }
+      result.add(
+        ConnectionEntry(
+          timestamp: timestamp,
+          network: network,
+          target: target,
+          host: host,
+          port: port,
+          route: route,
+        ),
+      );
+      if (result.length >= 120) break;
+    }
+    return result;
+  }
+
+  /// Поток активных соединений через WebSocket `/connections` с автоматическим fallback на журнал.
+  Stream<List<ConnectionEntry>> watchLiveConnections({
+    Duration interval = const Duration(seconds: 1),
+  }) {
+    late final StreamController<List<ConnectionEntry>> controller;
+    WebSocket? activeWs;
+    StreamSubscription<dynamic>? wsSub;
+    Timer? retryTimer;
+    var closed = false;
+
+    Future<void> connect() async {
+      if (closed) return;
+      if (!_tunnel.status.isActive) {
+        final fallback = await fetchLiveConnections();
+        if (!closed) controller.add(fallback);
+        return;
+      }
+      try {
+        final ws = await WebSocket.connect(
+          _clashWsUri('/connections?interval=${interval.inMilliseconds}').toString(),
+        ).timeout(const Duration(seconds: 3));
+        if (closed) {
+          await ws.close();
+          return;
+        }
+        activeWs = ws;
+        wsSub = ws.listen(
+          (raw) {
+            if (closed || raw is! String) return;
+            try {
+              final decoded = jsonDecode(raw);
+              if (decoded is! Map) return;
+              final entries = _parseConnectionsSnapshot(decoded);
+              final prev = _traffic;
+              final upTotal = (decoded['uploadTotal'] as num?)?.toInt();
+              final downTotal = (decoded['downloadTotal'] as num?)?.toInt();
+              final connLen = (decoded['connections'] as List?)?.length;
+              if (upTotal != null || downTotal != null || connLen != null) {
+                _traffic = TrafficStats(
+                  running: prev?.running ?? true,
+                  up: upTotal ?? prev?.up ?? 0,
+                  down: downTotal ?? prev?.down ?? 0,
+                  connections: connLen ?? prev?.connections ?? entries.length,
+                  balancer: prev?.balancer,
+                );
+                trafficRevision.value++;
+              }
+              controller.add(entries);
+            } catch (_) {}
+          },
+          onError: (_) async {
+            if (closed) return;
+            final fallback = await fetchLiveConnections();
+            if (!closed) controller.add(fallback);
+            retryTimer?.cancel();
+            retryTimer = Timer(const Duration(seconds: 2), connect);
+          },
+          onDone: () {
+            if (closed) return;
+            retryTimer?.cancel();
+            retryTimer = Timer(const Duration(seconds: 2), connect);
+          },
+          cancelOnError: true,
+        );
+      } catch (_) {
+        if (closed) return;
+        final fallback = await fetchLiveConnections();
+        if (!closed) controller.add(fallback);
+        if (_tunnel.status.isActive) {
+          retryTimer?.cancel();
+          retryTimer = Timer(const Duration(seconds: 2), connect);
+        }
+      }
+    }
+
+    controller = StreamController<List<ConnectionEntry>>(
+      onListen: () {
+        unawaited(connect());
+      },
+      onCancel: () {
+        closed = true;
+        retryTimer?.cancel();
+        wsSub?.cancel();
+        unawaited(activeWs?.close().catchError((_) {}));
+      },
+    );
+    return controller.stream;
+  }
+
+  /// Поток живых строк журнала через WebSocket `/logs`.
+  Stream<String> watchLiveLogs({String level = ''}) {
+    late final StreamController<String> controller;
+    WebSocket? activeWs;
+    StreamSubscription<dynamic>? wsSub;
+    Timer? retryTimer;
+    var closed = false;
+
+    Future<void> connect() async {
+      if (closed || !_tunnel.status.isActive) return;
+      final path = level.trim().isNotEmpty
+          ? '/logs?level=${Uri.encodeQueryComponent(level.trim())}'
+          : '/logs';
+      try {
+        final ws = await WebSocket.connect(
+          _clashWsUri(path).toString(),
+        ).timeout(const Duration(seconds: 3));
+        if (closed) {
+          await ws.close();
+          return;
+        }
+        activeWs = ws;
+        wsSub = ws.listen(
+          (raw) {
+            if (closed || raw is! String) return;
+            try {
+              final decoded = jsonDecode(raw);
+              if (decoded is Map) {
+                final type = (decoded['type'] ?? 'info').toString().trim().toUpperCase();
+                final payload = (decoded['payload'] ?? '').toString().trimRight();
+                if (payload.isNotEmpty) {
+                  controller.add('[$type] $payload');
+                }
+                return;
+              }
+            } catch (_) {}
+            if (raw.trim().isNotEmpty) {
+              controller.add(raw.trimRight());
+            }
+          },
+          onError: (_) {
+            if (closed) return;
+            retryTimer?.cancel();
+            retryTimer = Timer(const Duration(seconds: 2), connect);
+          },
+          onDone: () {
+            if (closed) return;
+            retryTimer?.cancel();
+            retryTimer = Timer(const Duration(seconds: 2), connect);
+          },
+          cancelOnError: true,
+        );
+      } catch (_) {
+        if (!closed && _tunnel.status.isActive) {
+          retryTimer?.cancel();
+          retryTimer = Timer(const Duration(seconds: 3), connect);
+        }
+      }
+    }
+
+    controller = StreamController<String>(
+      onListen: () {
+        unawaited(connect());
+      },
+      onCancel: () {
+        closed = true;
+        retryTimer?.cancel();
+        wsSub?.cancel();
+        unawaited(activeWs?.close().catchError((_) {}));
+      },
+    );
+    return controller.stream;
+  }
+
   /// Получает список активных соединений через Clash API или из журнала ядра
   /// без вызова глобального `notifyListeners()`.
   Future<List<ConnectionEntry>> fetchLiveConnections() async {
@@ -4514,7 +5084,7 @@ class AppController extends ChangeNotifier {
         ..idleTimeout = const Duration(milliseconds: 800);
       try {
         final req = await client
-            .getUrl(Uri.parse('http://127.0.0.1:19090/connections'))
+            .getUrl(_clashHttpUri('/connections'))
             .timeout(const Duration(milliseconds: 800));
         final resp = await req.close().timeout(const Duration(milliseconds: 800));
         if (resp.statusCode == 200) {
@@ -4523,62 +5093,8 @@ class AppController extends ChangeNotifier {
               .join()
               .timeout(const Duration(milliseconds: 800));
           final decoded = jsonDecode(body);
-          if (decoded is Map && decoded['connections'] is List) {
-            final result = <ConnectionEntry>[];
-            final seen = <String>{};
-            for (final item in decoded['connections'] as List) {
-              if (item is! Map) continue;
-              final meta =
-                  item['metadata'] is Map ? item['metadata'] as Map : const {};
-              final rawHost = (meta['host'] ?? '').toString().trim();
-              final rawIp = (meta['destinationIP'] ?? '').toString().trim();
-              final host = rawHost.isNotEmpty ? rawHost : rawIp;
-              if (host.isEmpty) continue;
-              final rawNet = (meta['network'] ?? 'tcp').toString().trim().toUpperCase();
-              final network = rawNet.isEmpty ? 'TCP' : rawNet;
-              final rawPort = meta['destinationPort'];
-              final port = rawPort is num
-                  ? rawPort.toInt()
-                  : (int.tryParse(rawPort?.toString() ?? '') ?? 0);
-              final target = '$host:$port';
-              if (!seen.add('$network|$target')) continue;
-              final startRaw = (item['start'] ?? '').toString().trim();
-              final parsedStart = DateTime.tryParse(startRaw);
-              final timestamp = parsedStart != null
-                  ? () {
-                      final dt = parsedStart.toLocal();
-                      return '${dt.hour.toString().padLeft(2, '0')}:'
-                          '${dt.minute.toString().padLeft(2, '0')}:'
-                          '${dt.second.toString().padLeft(2, '0')}';
-                    }()
-                  : startRaw;
-              final chainsRaw = item['chains'] is List
-                  ? (item['chains'] as List).join(' ').toLowerCase()
-                  : '';
-              final ruleRaw = (item['rule'] ?? '').toString().toLowerCase();
-              final routeHint = '$chainsRaw $ruleRaw';
-              var route = 'proxy';
-              if (routeHint.contains('hijack-dns') || routeHint.contains('dns')) {
-                route = 'dns';
-              } else if (routeHint.contains('direct')) {
-                route = 'direct';
-              } else if (routeHint.contains('desync')) {
-                route = 'desync';
-              } else if (routeHint.contains('block') || routeHint.contains('reject')) {
-                route = 'block';
-              }
-              result.add(
-                ConnectionEntry(
-                  timestamp: timestamp,
-                  network: network,
-                  target: target,
-                  host: host,
-                  port: port,
-                  route: route,
-                ),
-              );
-              if (result.length >= 120) break;
-            }
+          if (decoded is Map) {
+            final result = _parseConnectionsSnapshot(decoded);
             if (result.isNotEmpty) return result;
           }
         } else {
@@ -6086,7 +6602,7 @@ class AppController extends ChangeNotifier {
   }) async {
     final client = HttpClient()..connectionTimeout = timeout;
     try {
-      final uri = Uri.parse('http://127.0.0.1:19090$path');
+      final uri = _clashHttpUri(path);
       final req = await client.openUrl(method, uri).timeout(timeout);
       req.headers.set('Accept', 'application/json');
       if (body != null) {
@@ -6146,6 +6662,41 @@ class AppController extends ChangeNotifier {
 
   Future<bool> clearAdaptiveDesyncDomains() async =>
       await _clashApiJson('DELETE', '/tachyon/desync/domains') != null;
+
+  /// Возвращает статус активных Tailscale mesh-эндпоинтов и пиров (`GET /tailscale`).
+  Future<List<TailscaleEndpointStatus>> fetchTailscaleStatus() async {
+    final res = await _clashApiJson('GET', '/tailscale');
+    final rawEndpoints = res?['endpoints'];
+    if (rawEndpoints is! List) return const [];
+    return rawEndpoints
+        .whereType<Map>()
+        .map(
+          (e) => TailscaleEndpointStatus.fromJson(
+            e.map((k, v) => MapEntry(k.toString(), v)),
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  /// Измеряет задержку и транспорт до узла Tailscale (`GET /tailscale/{name}/ping`).
+  Future<TailscalePingResult?> pingTailscalePeer(
+    String endpointTag,
+    String address, {
+    int timeoutMs = 4000,
+    bool? peerActive,
+  }) async {
+    final tag = endpointTag.trim();
+    final addr = address.trim();
+    if (tag.isEmpty || addr.isEmpty) return null;
+    final res = await _clashApiJson(
+      'GET',
+      '/tailscale/${Uri.encodeComponent(tag)}/ping'
+          '?address=${Uri.encodeQueryComponent(addr)}&timeout=$timeoutMs',
+      timeout: Duration(milliseconds: timeoutMs + 1000),
+    );
+    if (res == null) return null;
+    return TailscalePingResult.fromJson(res, peerActiveHint: peerActive);
+  }
 
   Future<Profile?> provisionWarpProfile({required bool useMasque}) async {
     try {
@@ -6525,5 +7076,145 @@ class ServiceBalancerStatus {
   final int latencyMs;
   final bool isPinned;
   final bool probing;
+}
+
+/// Узел (пир) сети Tailscale по данным `GET /tailscale`.
+class TailscalePeerStatus {
+  const TailscalePeerStatus({
+    this.hostName = '',
+    this.dnsName = '',
+    this.tailscaleIps = const [],
+    this.online = false,
+    this.active = false,
+    this.rxBytes = 0,
+    this.txBytes = 0,
+    this.exitNode = false,
+    this.exitNodeOption = false,
+    this.lastSeen = '',
+    this.expired = false,
+  });
+
+  final String hostName;
+  final String dnsName;
+  final List<String> tailscaleIps;
+  final bool online;
+  final bool active;
+  final int rxBytes;
+  final int txBytes;
+  final bool exitNode;
+  final bool exitNodeOption;
+  final String lastSeen;
+  final bool expired;
+
+  String get displayName => hostName.isNotEmpty
+      ? hostName
+      : (dnsName.isNotEmpty ? dnsName.split('.').first : primaryIp);
+
+  String get primaryIp => tailscaleIps.isNotEmpty ? tailscaleIps.first : '';
+
+  static TailscalePeerStatus fromJson(Map<String, dynamic> json) =>
+      TailscalePeerStatus(
+        hostName: (json['host_name'] ?? '').toString(),
+        dnsName: (json['dns_name'] ?? '').toString(),
+        tailscaleIps: ((json['tailscale_ips'] as List?) ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
+        online: json['online'] == true,
+        active: json['active'] == true,
+        rxBytes: (json['rx_bytes'] as num?)?.toInt() ?? 0,
+        txBytes: (json['tx_bytes'] as num?)?.toInt() ?? 0,
+        exitNode: json['exit_node'] == true,
+        exitNodeOption: json['exit_node_option'] == true,
+        lastSeen: (json['last_seen'] ?? '').toString(),
+        expired: json['expired'] == true,
+      );
+}
+
+/// Состояние эндпоинта Tailscale по данным `GET /tailscale`.
+class TailscaleEndpointStatus {
+  const TailscaleEndpointStatus({
+    this.tag = '',
+    this.state = '',
+    this.magicDnsSuffix = '',
+    this.selfIps = const [],
+    this.peers = const [],
+  });
+
+  final String tag;
+  final String state;
+  final String magicDnsSuffix;
+  final List<String> selfIps;
+  final List<TailscalePeerStatus> peers;
+
+  static TailscaleEndpointStatus fromJson(Map<String, dynamic> json) {
+    final selfObj = json['self'];
+    final selfIps = selfObj is Map && selfObj['tailscale_ips'] is List
+        ? (selfObj['tailscale_ips'] as List)
+            .map((e) => e.toString())
+            .toList(growable: false)
+        : const <String>[];
+    final rawPeers = json['peers'] as List? ?? const [];
+    return TailscaleEndpointStatus(
+      tag: (json['tag'] ?? '').toString(),
+      state: (json['state'] ?? '').toString(),
+      magicDnsSuffix: (json['magic_dns_suffix'] ?? '').toString(),
+      selfIps: selfIps,
+      peers: rawPeers
+          .whereType<Map>()
+          .map(
+            (e) => TailscalePeerStatus.fromJson(
+              e.map((k, v) => MapEntry(k.toString(), v)),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+}
+
+/// Результат пинга узла Tailscale (`GET /tailscale/{name}/ping`).
+class TailscalePingResult {
+  const TailscalePingResult({
+    required this.latencyMs,
+    required this.transportMode,
+    this.relay = '',
+  });
+
+  final double latencyMs;
+
+  /// `'direct'` (прямой UDP), `'derp'` (DERP relay) или `'unknown'`.
+  final String transportMode;
+  final String relay;
+
+  bool get isDirect => transportMode == 'direct';
+  bool get isDerp => transportMode == 'derp';
+
+  static TailscalePingResult fromJson(
+    Map<String, dynamic> json, {
+    bool? peerActiveHint,
+  }) {
+    final latency = (json['latency'] as num?)?.toDouble() ?? 0.0;
+    final rawMode = (json['mode'] ?? json['transport'] ?? '').toString().trim().toLowerCase();
+    final relay = (json['derp'] ?? json['relay'] ?? '').toString().trim();
+    final String transportMode;
+    if (json['direct'] == true || rawMode == 'direct' || rawMode == 'udp') {
+      transportMode = 'direct';
+    } else if (json['direct'] == false ||
+        relay.isNotEmpty ||
+        rawMode.contains('derp') ||
+        rawMode.contains('relay')) {
+      transportMode = 'derp';
+    } else if (peerActiveHint == true) {
+      transportMode = 'direct';
+    } else if (peerActiveHint == false) {
+      transportMode = 'derp';
+    } else {
+      transportMode = 'unknown';
+    }
+    return TailscalePingResult(
+      latencyMs: latency,
+      transportMode: transportMode,
+      relay: relay,
+    );
+  }
 }
 

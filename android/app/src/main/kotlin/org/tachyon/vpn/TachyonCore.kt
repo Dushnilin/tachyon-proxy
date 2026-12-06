@@ -164,6 +164,39 @@ object TachyonCore {
         return nativeStats()
     }
 
+    fun updateNetworkState(json: String): Boolean {
+        if (!loaded) return false
+        return try {
+            setNetworkState(json) == 0
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun updateUidPackages(json: String): Int {
+        if (!loaded) return -1
+        return try {
+            setUidPackages(json)
+        } catch (_: UnsatisfiedLinkError) {
+            -1
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    fun applyDeltaSafe(base: ByteArray, patch: ByteArray): ByteArray? {
+        if (!loaded) return null
+        return try {
+            applyDelta(base, patch)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     external fun check(config: String): String?
     external fun fetchSubscription(
         url: String,
@@ -173,6 +206,9 @@ object TachyonCore {
         insecure: Boolean,
     ): String?
     external fun parseSubscription(payload: String): String?
+    external fun setNetworkState(json: String): Int
+    external fun setUidPackages(json: String): Int
+    external fun applyDelta(base: ByteArray, patch: ByteArray): ByteArray?
     external fun start(config: String, tunFd: Int, protectPath: String, logPath: String): Int
     external fun stop(): Int
     external fun lastError(): String?

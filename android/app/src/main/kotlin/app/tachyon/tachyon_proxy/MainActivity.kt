@@ -339,6 +339,9 @@ class MainActivity : FlutterFragmentActivity() {
                     "check" -> handleCheck(call, result)
                     "fetchSubscription" -> handleFetchSubscription(call, result)
                     "parseSubscription" -> handleParseSubscription(call, result)
+                    "applyDelta" -> handleApplyDelta(call, result)
+                    "setNetworkState" -> handleSetNetworkState(call, result)
+                    "setUidPackages" -> handleSetUidPackages(call, result)
                     "start" -> handleStart(call, result)
                     "stop" -> handleStop(result)
                     "status" -> result.success(currentStatus())
@@ -462,6 +465,82 @@ class MainActivity : FlutterFragmentActivity() {
             }.getOrElse { error -> """{"ok":false,"error":"${escape(error.message)}"}""" }
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) result.success(response)
+            }
+        })
+    }
+
+    /** Применяет бинарную TDLT-дельту к локальному `.trs` файлу. */
+    private fun handleApplyDelta(call: MethodCall, result: MethodChannel.Result) {
+        val base = call.argument<ByteArray>("base")
+        val patch = call.argument<ByteArray>("patch")
+        if (base == null || patch == null || base.isEmpty() || patch.isEmpty()) {
+            result.success(null)
+            return
+        }
+        submitTask(ioExecutor, Runnable {
+            val out = runCatching {
+                if (TachyonCore.isAvailable || TachyonCore.ensureInitialized(applicationContext)) {
+                    TachyonCore.applyDeltaSafe(base, patch)
+                } else {
+                    null
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(out)
+            }
+        })
+    }
+
+    /** Передаёт текущее состояние сети в нативное ядро. */
+    private fun handleSetNetworkState(call: MethodCall, result: MethodChannel.Result) {
+        val explicitJson = call.argument<String>("json")
+        submitTask(ioExecutor, Runnable {
+            val ok = runCatching {
+                if (!TachyonCore.isAvailable && !TachyonCore.ensureInitialized(applicationContext)) {
+                    false
+                } else {
+                    val json = if (!explicitJson.isNullOrBlank()) {
+                        explicitJson
+                    } else {
+                        WifiSsidHelper.collectNetworkStateJson(applicationContext)
+                    }
+                    TachyonCore.updateNetworkState(json)
+                }
+            }.getOrDefault(false)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(ok)
+            }
+        })
+    }
+
+    /** Передаёт карту UID -> package_name в нативное ядро. */
+    @Suppress("DEPRECATION")
+    private fun handleSetUidPackages(call: MethodCall, result: MethodChannel.Result) {
+        val explicitJson = call.argument<String>("json")
+        submitTask(ioExecutor, Runnable {
+            val count = runCatching {
+                if (!TachyonCore.isAvailable && !TachyonCore.ensureInitialized(applicationContext)) {
+                    -1
+                } else {
+                    val payload = if (!explicitJson.isNullOrBlank()) {
+                        explicitJson
+                    } else {
+                        val packages = packageManager.getInstalledPackages(0)
+                        val obj = JSONObject()
+                        for (info in packages) {
+                            val uid = info.applicationInfo?.uid ?: continue
+                            val pkg = info.packageName
+                            if (uid >= 0 && !pkg.isNullOrEmpty() && !obj.has(uid.toString())) {
+                                obj.put(uid.toString(), pkg)
+                            }
+                        }
+                        obj.toString()
+                    }
+                    TachyonCore.updateUidPackages(payload)
+                }
+            }.getOrDefault(-1)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(count)
             }
         })
     }
@@ -770,15 +849,22 @@ class MainActivity : FlutterFragmentActivity() {
         return "none"
     }
 
-    /** Возвращает информацию о текущем Wi-Fi подключении и видимых рядом сетях. */
-    private fun currentWifiInfo(): Map<String, Any?> = mapOf(
-        "ssid" to WifiSsidHelper.getCurrentWifiSsid(this),
-        "isWifi" to WifiSsidHelper.isWifiConnected(this),
-        "hasPermission" to WifiSsidHelper.hasLocationPermission(this),
-        "locationEnabled" to WifiSsidHelper.isLocationEnabled(this),
-        "nearbySsids" to WifiSsidHelper.getNearbySsids(this),
-        "pausedWifiSsid" to TunnelStateHolder.pausedByWifiSsid,
-    )
+    /** Возвращает информацию о текущем Wi-Fi подключении и состоянии физической сети. */
+    private fun currentWifiInfo(): Map<String, Any?> {
+        val state = WifiSsidHelper.collectNetworkState(this)
+        return mapOf(
+            "ssid" to WifiSsidHelper.getCurrentWifiSsid(this),
+            "bssid" to WifiSsidHelper.getCurrentWifiBssid(this),
+            "networkType" to (state["network_type"] ?: currentNetworkType()),
+            "isExpensive" to (state["network_is_expensive"] == true),
+            "isConstrained" to (state["network_is_constrained"] == true),
+            "isWifi" to WifiSsidHelper.isWifiConnected(this),
+            "hasPermission" to WifiSsidHelper.hasLocationPermission(this),
+            "locationEnabled" to WifiSsidHelper.isLocationEnabled(this),
+            "nearbySsids" to WifiSsidHelper.getNearbySsids(this),
+            "pausedWifiSsid" to TunnelStateHolder.pausedByWifiSsid,
+        )
+    }
 
     private fun handleRequestWifiPermission(result: MethodChannel.Result) {
         if (WifiSsidHelper.hasLocationPermission(this)) {

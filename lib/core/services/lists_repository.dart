@@ -1,8 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+
+import 'core_bridge.dart';
+
+typedef DeltaApplier = Future<Uint8List?> Function(Uint8List base, Uint8List patch);
 
 /// Каталог списков правил `tachyon-lists`.
 ///
@@ -10,8 +15,12 @@ import 'package:crypto/crypto.dart';
 /// — родной формат ядра. Каталог `catalog.json` содержит описание списков,
 /// рекомендованное действие и контрольную сумму.
 class ListsRepository {
-  ListsRepository({required this.directory, HttpClient? client})
-      : _client = client ?? HttpClient(),
+  ListsRepository({
+    required this.directory,
+    HttpClient? client,
+    this.baseUrl = repoRoot,
+    this.deltaApplier,
+  })  : _client = client ?? HttpClient(),
         _hasCustomClient = client != null;
 
   static const repoRoot = 'https://raw.githubusercontent.com/Dushnilin/tachyon-lists/main';
@@ -19,6 +28,12 @@ class ListsRepository {
 
   /// Приватный каталог приложения: сюда кладутся скачанные списки.
   final String directory;
+
+  /// Базовый URL корня `tachyon-lists`.
+  final String baseUrl;
+
+  /// Опциональный обработчик бинарных TDLT-патчей (для тестов и мостов).
+  final DeltaApplier? deltaApplier;
 
   final HttpClient _client;
   final bool _hasCustomClient;
@@ -105,8 +120,9 @@ class ListsRepository {
 
   /// Скачивает каталог. Ошибка не критична: приложение работает и без него.
   Future<ListsCatalog> refreshCatalog() async {
+    final targetUrl = baseUrl == repoRoot ? catalogUrl : '$baseUrl/release/catalog.json';
     final bytes = await _getBytesWithTunnelFallback(
-      Uri.parse(catalogUrl),
+      Uri.parse(targetUrl),
       timeout: const Duration(seconds: 20),
     );
     final body = utf8.decode(bytes, allowMalformed: true);
@@ -117,7 +133,7 @@ class ListsRepository {
   /// Путь, куда кладётся список с данным идентификатором.
   String pathFor(String id) => '$directory/lists/$id.trs';
 
-  /// Скачивает список в формате `.trs`.
+  /// Скачивает список в формате `.trs` (с инкрементальной TDLT-дельтой при наличии локальной базы).
   ///
   /// Возвращает путь к файлу или текст ошибки.
   Future<String> download(String id) async {
@@ -126,11 +142,22 @@ class ListsRepository {
       await listsDir.create(recursive: true);
     }
 
-    // Путь к файлу берём из каталога: он знает и формат, и контрольную
-    // сумму. Без каталога предполагаем стандартное расположение.
     final entry = _catalog?.entryById(id);
-    final relative = entry?.trsPath ?? 'release/tachyon/$id.trs';
-    final url = '$repoRoot/$relative';
+    final file = File(pathFor(id));
+
+    // Пробуем инкрементальное обновление `.trs.delta`, если локальный `.trs` уже существует.
+    if (entry != null && await file.exists()) {
+      final deltaAppliedPath = await _tryApplyDelta(file, entry);
+      if (deltaAppliedPath != null) {
+        return deltaAppliedPath;
+      }
+    }
+
+    // Полное скачивание `.trs` (основной путь и автоматический fallback при несовпадении дельты).
+    final relative = (entry != null && entry.trsPath.isNotEmpty)
+        ? entry.trsPath
+        : 'release/tachyon/$id.trs';
+    final url = '$baseUrl/$relative';
     final List<int> bytes;
     try {
       bytes = await _getBytesWithTunnelFallback(
@@ -164,11 +191,72 @@ class ListsRepository {
 
     // Файл подменяется целиком: сначала рядом пишется временный, затем
     // он переименовывается. Прерванная загрузка не портит рабочую версию.
-    final file = File(pathFor(id));
     final temporary = File('${file.path}.part');
     await temporary.writeAsBytes(bytes, flush: true);
     await temporary.rename(file.path);
     return file.path;
+  }
+
+  /// Пытается применить `.trs.delta` к локальному `.trs`.
+  /// Возвращает путь к файлу при успехе/актуальности либо `null` для fallback на полный `.trs`.
+  Future<String?> _tryApplyDelta(File localFile, ListsEntry entry) async {
+    try {
+      final baseBytes = await localFile.readAsBytes();
+      if (baseBytes.length < 4 || String.fromCharCodes(baseBytes.take(4)) != 'TSRS') {
+        return null;
+      }
+      final localDigest = sha256.convert(baseBytes).toString().toLowerCase();
+      final targetDigest = entry.sha256Trs.trim().toLowerCase();
+      if (targetDigest.isNotEmpty && localDigest == targetDigest) {
+        return localFile.path;
+      }
+      if (entry.trsDeltaPath.isEmpty || entry.baseSha256TrsDelta.isEmpty) {
+        return null;
+      }
+      if (localDigest != entry.baseSha256TrsDelta.trim().toLowerCase()) {
+        return null;
+      }
+
+      final patchBytes = await _getBytesWithTunnelFallback(
+        Uri.parse('$baseUrl/${entry.trsDeltaPath}'),
+        timeout: const Duration(seconds: 30),
+      );
+      if (patchBytes.length < 4 || String.fromCharCodes(patchBytes.take(4)) != 'TDLT') {
+        return null;
+      }
+      final expectedPatchDigest = entry.sha256TrsDelta.trim().toLowerCase();
+      if (expectedPatchDigest.isNotEmpty) {
+        final actualPatchDigest = sha256.convert(patchBytes).toString().toLowerCase();
+        if (actualPatchDigest != expectedPatchDigest) {
+          return null;
+        }
+      }
+
+      final applier = deltaApplier ?? CoreBridge.instance.applyDelta;
+      final patched = await applier(
+        Uint8List.fromList(baseBytes),
+        Uint8List.fromList(patchBytes),
+      );
+      if (patched == null || patched.length < 4) {
+        return null;
+      }
+      if (String.fromCharCodes(patched.take(4)) != 'TSRS') {
+        return null;
+      }
+      if (targetDigest.isNotEmpty) {
+        final patchedDigest = sha256.convert(patched).toString().toLowerCase();
+        if (patchedDigest != targetDigest) {
+          return null;
+        }
+      }
+
+      final temporary = File('${localFile.path}.part');
+      await temporary.writeAsBytes(patched, flush: true);
+      await temporary.rename(localFile.path);
+      return localFile.path;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Размер скачанного файла; 0, если его нет.
@@ -238,6 +326,10 @@ class ListsEntry {
     this.trsPath = '',
     this.sha256Trs = '',
     this.sizeTrs = 0,
+    this.trsDeltaPath = '',
+    this.baseSha256TrsDelta = '',
+    this.sha256TrsDelta = '',
+    this.sizeTrsDelta = 0,
   });
 
   final String id;
@@ -262,6 +354,18 @@ class ListsEntry {
 
   /// Размер файла `.trs` в байтах.
   final int sizeTrs;
+
+  /// Путь к файлу бинарной дельты `.trs.delta` относительно корня репозитория.
+  final String trsDeltaPath;
+
+  /// Ожидаемая SHA-256 локальной базы `.trs`, от которой собрана дельта.
+  final String baseSha256TrsDelta;
+
+  /// Ожидаемая SHA-256 самого патча `.trs.delta`.
+  final String sha256TrsDelta;
+
+  /// Размер патча `.trs.delta` в байтах.
+  final int sizeTrsDelta;
 
   /// Человеческое название группы.
   String get groupLabel => switch (group) {
@@ -288,6 +392,7 @@ class ListsEntry {
 
   static ListsEntry fromJson(Map<String, dynamic> json) {
     final counts = (json['counts'] as Map<String, dynamic>?) ?? const {};
+    final files = json['files'] as Map<String, dynamic>?;
     return ListsEntry(
       id: (json['id'] as String?) ?? '',
       group: (json['group'] as String?) ?? 'other',
@@ -301,9 +406,13 @@ class ListsEntry {
       subnetCount:
           ((counts['ipv4_cidr'] as num?)?.toInt() ?? 0) +
           ((counts['ipv6_cidr'] as num?)?.toInt() ?? 0),
-      trsPath: ((json['files'] as Map<String, dynamic>?)?['trs'] as String?) ?? '',
+      trsPath: (files?['trs'] as String?) ?? '',
       sha256Trs: (json['sha256_trs'] as String?) ?? '',
       sizeTrs: (json['size_trs'] as num?)?.toInt() ?? 0,
+      trsDeltaPath: (files?['trs_delta'] as String?) ?? '',
+      baseSha256TrsDelta: (json['base_sha256_trs_delta'] as String?) ?? '',
+      sha256TrsDelta: (json['sha256_trs_delta'] as String?) ?? '',
+      sizeTrsDelta: (json['size_trs_delta'] as num?)?.toInt() ?? 0,
     );
   }
 }

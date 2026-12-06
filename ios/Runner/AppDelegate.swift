@@ -29,6 +29,10 @@ import UniformTypeIdentifiers
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "app.tachyon.proxy.netmonitor")
     private var currentNetworkType: String = "wifi"
+    private var currentIsExpensive: Bool = false
+    private var currentIsConstrained: Bool = false
+    private var currentWifiSsid: String = ""
+    private var currentWifiBssid: String = ""
 
     private var workingDirectory: URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId) {
@@ -221,6 +225,77 @@ import UniformTypeIdentifiers
                 }
             }
 
+        case "applyDelta":
+            guard let baseTyped = args?["base"] as? FlutterStandardTypedData,
+                  let patchTyped = args?["patch"] as? FlutterStandardTypedData else {
+                result(nil)
+                return
+            }
+            let baseData = baseTyped.data
+            let patchData = patchTyped.data
+            if baseData.isEmpty || patchData.isEmpty {
+                result(nil)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                var outPtr: UnsafeMutablePointer<UInt8>?
+                var outLen: Int = 0
+                let rc: Int32 = baseData.withUnsafeBytes { baseBuf in
+                    patchData.withUnsafeBytes { patchBuf in
+                        guard let bPtr = baseBuf.bindMemory(to: UInt8.self).baseAddress,
+                              let pPtr = patchBuf.bindMemory(to: UInt8.self).baseAddress else {
+                            return -1
+                        }
+                        return tachyon_core_apply_delta(
+                            bPtr,
+                            baseData.count,
+                            pPtr,
+                            patchData.count,
+                            &outPtr,
+                            &outLen
+                        )
+                    }
+                }
+                guard rc == 0, let ptr = outPtr, outLen > 0 else {
+                    if let ptr = outPtr {
+                        tachyon_core_bytes_free(ptr, outLen)
+                    }
+                    DispatchQueue.main.async {
+                        result(nil)
+                    }
+                    return
+                }
+                let outData = Data(bytes: ptr, count: outLen)
+                tachyon_core_bytes_free(ptr, outLen)
+                DispatchQueue.main.async {
+                    result(FlutterStandardTypedData(bytes: outData))
+                }
+            }
+
+        case "setNetworkState":
+            let explicitJson = (args?["json"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let payloadJson = (explicitJson?.isEmpty == false) ? explicitJson! : buildNetworkStateJson()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let rc = payloadJson.withCString { cstr in
+                    tachyon_core_set_network_state(cstr)
+                }
+                DispatchQueue.main.async {
+                    self?.forwardNetworkStateToExtension(payloadJson)
+                    result(rc == 0)
+                }
+            }
+
+        case "setUidPackages":
+            let payloadJson = (args?["json"] as? String) ?? "{}"
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rc = payloadJson.withCString { cstr in
+                    tachyon_core_set_uid_packages(cstr)
+                }
+                DispatchQueue.main.async {
+                    result(Int(rc))
+                }
+            }
+
         case "start":
             let config = (args?["config"] as? String) ?? ""
             let serverName = (args?["serverName"] as? String) ?? ""
@@ -260,9 +335,18 @@ import UniformTypeIdentifiers
             if #available(iOS 14.0, *) {
                 NEHotspotNetwork.fetchCurrent { [weak self] network in
                     let ssid = network?.ssid ?? ""
-                    let isWifi = (self?.currentNetworkType == "wifi")
+                    let rawBssid = (network?.bssid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let bssid = (rawBssid == "00:00:00:00:00:00" || rawBssid == "02:00:00:00:00:00") ? "" : rawBssid
+                    self?.currentWifiSsid = ssid
+                    self?.currentWifiBssid = bssid
+                    let netType = self?.currentNetworkType ?? "other"
+                    let isWifi = (netType == "wifi")
                     result([
                         "ssid": ssid,
+                        "bssid": bssid,
+                        "networkType": netType,
+                        "isExpensive": self?.currentIsExpensive ?? false,
+                        "isConstrained": self?.currentIsConstrained ?? false,
                         "isWifi": isWifi,
                         "hasPermission": true,
                         "locationEnabled": true,
@@ -272,7 +356,11 @@ import UniformTypeIdentifiers
                 }
             } else {
                 result([
-                    "ssid": "",
+                    "ssid": currentWifiSsid,
+                    "bssid": currentWifiBssid,
+                    "networkType": currentNetworkType,
+                    "isExpensive": currentIsExpensive,
+                    "isConstrained": currentIsConstrained,
                     "isWifi": currentNetworkType == "wifi",
                     "hasPermission": true,
                     "locationEnabled": true,
@@ -471,11 +559,13 @@ import UniformTypeIdentifiers
             let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = "\(baseBundleId).PacketTunnel"
             proto.serverAddress = serverName.isEmpty ? "Tachyon" : serverName
+            let initialNetworkJson = self.buildNetworkStateJson()
             var providerConfig: [String: Any] = [
                 "config": config,
                 "serverName": serverName,
                 "mtu": mtu,
                 "proxyOnly": proxyOnly,
+                "networkStateJson": initialNetworkJson,
             ]
             if !trsFiles.isEmpty {
                 providerConfig["trsFiles"] = trsFiles
@@ -501,6 +591,7 @@ import UniformTypeIdentifiers
                         "config": config as NSString,
                         "mtu": NSNumber(value: mtu),
                         "proxyOnly": NSNumber(value: proxyOnly),
+                        "networkStateJson": initialNetworkJson as NSString,
                     ]
                     let stopAndStart = {
                         manager.connection.stopVPNTunnel()
@@ -764,10 +855,62 @@ import UniformTypeIdentifiers
             } else if path.usesInterfaceType(.wiredEthernet) {
                 self.currentNetworkType = "ethernet"
             } else {
-                self.currentNetworkType = "wifi"
+                self.currentNetworkType = "other"
+            }
+            self.currentIsExpensive = path.isExpensive
+            self.currentIsConstrained = path.isConstrained
+            if self.currentNetworkType != "wifi" {
+                self.currentWifiSsid = ""
+                self.currentWifiBssid = ""
+                self.pushNetworkStateToCoreAndExtension()
+            } else if #available(iOS 14.0, *) {
+                NEHotspotNetwork.fetchCurrent { [weak self] network in
+                    guard let self = self else { return }
+                    self.currentWifiSsid = network?.ssid ?? ""
+                    let rawBssid = (network?.bssid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    self.currentWifiBssid = (rawBssid == "00:00:00:00:00:00" || rawBssid == "02:00:00:00:00:00") ? "" : rawBssid
+                    self.pushNetworkStateToCoreAndExtension()
+                }
+            } else {
+                self.pushNetworkStateToCoreAndExtension()
             }
         }
         pathMonitor.start(queue: monitorQueue)
+    }
+
+    private func buildNetworkStateJson() -> String {
+        let coreType: String
+        switch currentNetworkType {
+        case "wifi", "cellular", "ethernet", "other":
+            coreType = currentNetworkType
+        default:
+            coreType = "other"
+        }
+        let payload: [String: Any] = [
+            "network_type": coreType,
+            "wifi_ssid": coreType == "wifi" ? currentWifiSsid : "",
+            "wifi_bssid": coreType == "wifi" ? currentWifiBssid : "",
+            "network_is_expensive": currentIsExpensive,
+            "network_is_constrained": currentIsConstrained,
+        ]
+        return Self.encodeJsonString(payload) ?? "{}"
+    }
+
+    private func pushNetworkStateToCoreAndExtension() {
+        let json = buildNetworkStateJson()
+        _ = json.withCString { cstr in
+            tachyon_core_set_network_state(cstr)
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.forwardNetworkStateToExtension(json)
+        }
+    }
+
+    private func forwardNetworkStateToExtension(_ json: String) {
+        guard let session = vpnManager?.connection as? NETunnelProviderSession else { return }
+        let st = session.status
+        guard st == .connected || st == .connecting || st == .reasserting else { return }
+        sendExtensionCommand(["cmd": "networkState", "json": json], session: session) { _ in }
     }
 
     // MARK: - Share Sheet & QR Scanner

@@ -1,11 +1,16 @@
 import Darwin
 import Foundation
+import Network
 import NetworkExtension
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     static let appGroupId = "group.app.tachyon.proxy"
 
     private let engineQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.engine", qos: .userInitiated)
+    private let netMonitorQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.netmonitor")
+    private var pathMonitor: NWPathMonitor?
+    private var lastWifiSsid: String = ""
+    private var lastWifiBssid: String = ""
     private var utunInterfaceName: String = ""
     private var baselineUpBytes: UInt64 = 0
     private var baselineDownBytes: UInt64 = 0
@@ -74,6 +79,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let workDir = self.workingDirectory
                 FileManager.default.changeCurrentDirectoryPath(workDir.path)
 
+                if let initialNetJson = (options?["networkStateJson"] as? String)
+                    ?? (protoConfig?["networkStateJson"] as? String),
+                   !initialNetJson.isEmpty {
+                    self.applyNetworkStateJson(initialNetJson)
+                }
+
                 let preparedConfig = self.prepareConfigJson(rawConfig, logPath: self.logFileURL.path, workDir: workDir)
                 let tunFd: Int32
                 if proxyOnly {
@@ -114,6 +125,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 self.lastErrorMessage = ""
+                self.startPathMonitor()
                 self.installMemoryPressureMonitor()
                 completionHandler(nil)
             }
@@ -125,6 +137,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         engineQueue.async {
+            self.pathMonitor?.cancel()
+            self.pathMonitor = nil
             self.memoryPressureSource?.cancel()
             self.memoryPressureSource = nil
             _ = tachyon_core_stop()
@@ -237,6 +251,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     )
                 }
                 let reply: [String: Any] = ["ok": rc == 0, "error": err]
+                let data = try? JSONSerialization.data(withJSONObject: reply)
+                completionHandler(data)
+            }
+
+        case "networkState":
+            let json = (obj["json"] as? String) ?? ""
+            engineQueue.async {
+                if !json.isEmpty {
+                    self.applyNetworkStateJson(json)
+                }
+                let reply: [String: Any] = ["ok": !json.isEmpty]
                 let data = try? JSONSerialization.data(withJSONObject: reply)
                 completionHandler(data)
             }
@@ -487,6 +512,62 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let c = (mask >> 8) & 0xFF
         let d = mask & 0xFF
         return "\(a).\(b).\(c).\(d)"
+    }
+
+    private func startPathMonitor() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let netType: String
+            if path.status != .satisfied {
+                netType = "other"
+            } else if path.usesInterfaceType(.wifi) {
+                netType = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                netType = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                netType = "ethernet"
+            } else {
+                netType = "other"
+            }
+            if netType != "wifi" {
+                self.lastWifiSsid = ""
+                self.lastWifiBssid = ""
+            }
+            let payload: [String: Any] = [
+                "network_type": netType,
+                "wifi_ssid": netType == "wifi" ? self.lastWifiSsid : "",
+                "wifi_bssid": netType == "wifi" ? self.lastWifiBssid : "",
+                "network_is_expensive": path.isExpensive,
+                "network_is_constrained": path.isConstrained,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload),
+               let json = String(data: data, encoding: .utf8) {
+                self.engineQueue.async {
+                    _ = json.withCString { cstr in
+                        tachyon_core_set_network_state(cstr)
+                    }
+                }
+            }
+        }
+        monitor.start(queue: netMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    private func applyNetworkStateJson(_ json: String) {
+        if let data = json.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let ssid = parsed["wifi_ssid"] as? String {
+                lastWifiSsid = ssid
+            }
+            if let bssid = parsed["wifi_bssid"] as? String {
+                lastWifiBssid = bssid
+            }
+        }
+        _ = json.withCString { cstr in
+            tachyon_core_set_network_state(cstr)
+        }
     }
 
     private func installMemoryPressureMonitor() {

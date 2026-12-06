@@ -19,7 +19,7 @@ class ConnectionsScreen extends StatefulWidget {
 }
 
 class _ConnectionsScreenState extends State<ConnectionsScreen> {
-  Timer? _timer;
+  StreamSubscription<List<ConnectionEntry>>? _wsSub;
   String _query = '';
   String _netFilter = 'ALL'; // ALL, TCP, UDP
   List<ConnectionEntry> _entries = const [];
@@ -29,8 +29,16 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _refresh();
-      _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
+      _subscribeLive();
+    });
+  }
+
+  void _subscribeLive() {
+    _wsSub?.cancel();
+    final controller = AppScope.read(context);
+    _wsSub = controller.watchLiveConnections().listen((entries) {
+      if (!mounted) return;
+      setState(() => _entries = entries);
     });
   }
 
@@ -48,7 +56,7 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _wsSub?.cancel();
     super.dispose();
   }
 

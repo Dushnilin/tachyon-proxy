@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
+import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
 import '../../core/services/privacy_mask.dart';
 
@@ -45,6 +46,10 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   Map<String, dynamic>? _leakAudit;
   bool _loadingFlight = false;
   Map<String, dynamic>? _flightLog;
+  bool _loadingTailscale = false;
+  List<TailscaleEndpointStatus> _tailscaleEndpoints = const [];
+  final Map<String, TailscalePingResult> _tailscalePings = {};
+  final Set<String> _pingingTailscalePeers = {};
 
   @override
   void dispose() {
@@ -810,6 +815,126 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                     ),
                   ),
                 ],
+              ],
+            ),
+          ),
+          const SizedBox(height: Space.xl),
+          const SectionLabel('Tailscale Mesh и Ping узлов'),
+          HairlineCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Проверка задержки до узлов Tailscale (`GET /tailscale/{name}/ping`) и режима канала (прямой UDP или DERP relay).',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: Space.sm),
+                OutlinedButton.icon(
+                  onPressed: (!isConnected || _loadingTailscale)
+                      ? null
+                      : () async {
+                          setState(() => _loadingTailscale = true);
+                          final eps = await controller.fetchTailscaleStatus();
+                          if (!mounted) return;
+                          setState(() {
+                            _tailscaleEndpoints = eps;
+                            _loadingTailscale = false;
+                          });
+                        },
+                  icon: const Icon(Icons.hub_outlined, size: 16),
+                  label: Text(
+                    _loadingTailscale
+                        ? 'Запрос узлов...'
+                        : 'Обновить узлы Tailscale',
+                  ),
+                ),
+                if (_tailscaleEndpoints.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: Space.sm),
+                    child: Text(
+                      isConnected
+                          ? 'Нажмите «Обновить узлы Tailscale», чтобы получить список пиров.'
+                          : 'Подключите туннель с профилем Tailscale для опроса пиров.',
+                      style: TextStyle(fontSize: 12, color: tokens.muted),
+                    ),
+                  )
+                else
+                  for (final ep in _tailscaleEndpoints) ...[
+                    const SizedBox(height: Space.sm),
+                    Text(
+                      '${ep.tag} · ${ep.state.isEmpty ? "ready" : ep.state}'
+                      '${ep.selfIps.isNotEmpty ? " (${ep.selfIps.first})" : ""}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.ink,
+                      ),
+                    ),
+                    const SizedBox(height: Space.xs),
+                    for (final peer in ep.peers)
+                      Builder(
+                        builder: (context) {
+                          final ip = peer.primaryIp;
+                          final key = '${ep.tag}|$ip';
+                          final pingRes = _tailscalePings[key];
+                          final pinging = _pingingTailscalePeers.contains(key);
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              peer.online ? Icons.circle : Icons.circle_outlined,
+                              size: 12,
+                              color: peer.online ? tokens.success : tokens.muted,
+                            ),
+                            title: Text(
+                              peer.displayName,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                            subtitle: Text(
+                              [
+                                if (ip.isNotEmpty) ip,
+                                if (pingRes != null)
+                                  '${pingRes.latencyMs.toStringAsFixed(1)} мс · '
+                                      '${pingRes.isDirect ? "Прямой UDP" : (pingRes.isDerp ? (pingRes.relay.isNotEmpty ? "DERP (${pingRes.relay})" : "DERP relay") : "Определяется")}'
+                                else
+                                  peer.active ? 'Прямой UDP' : 'DERP / ожидание',
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: pingRes != null && pingRes.isDirect
+                                    ? tokens.success
+                                    : tokens.muted,
+                              ),
+                            ),
+                            trailing: ip.isEmpty
+                                ? null
+                                : OutlinedButton(
+                                    onPressed: (!isConnected || pinging)
+                                        ? null
+                                        : () async {
+                                            setState(() => _pingingTailscalePeers.add(key));
+                                            final res = await controller.pingTailscalePeer(
+                                              ep.tag,
+                                              ip,
+                                              peerActive: peer.active,
+                                            );
+                                            if (!mounted) return;
+                                            setState(() {
+                                              _pingingTailscalePeers.remove(key);
+                                              if (res != null) {
+                                                _tailscalePings[key] = res;
+                                              }
+                                            });
+                                          },
+                                    child: Text(
+                                      pinging ? '...' : 'Ping',
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                  ),
+                          );
+                        },
+                      ),
+                  ],
               ],
             ),
           ),

@@ -307,8 +307,9 @@ class Profile {
       return exitNode.isNotEmpty ? 'TAILSCALE · EXIT NODE' : 'TAILSCALE · MESH';
     }
     if (type == 'openconnect') {
-      final flavor = (extra['flavor'] ?? 'anyconnect').toString().trim().toUpperCase();
-      return 'OPENCONNECT · ${flavor.isEmpty ? "ANYCONNECT" : flavor}';
+      final rawFlavor = (extra['flavor'] ?? 'anyconnect').toString().trim().toLowerCase();
+      final displayFlavor = rawFlavor == 'gp' ? 'GLOBALPROTECT' : rawFlavor.toUpperCase();
+      return 'OPENCONNECT · ${displayFlavor.isEmpty ? "ANYCONNECT" : displayFlavor}';
     }
     if (type == 'hysteria2' || type == 'hysteria' || type == 'tuic') {
       parts.add('QUIC');
@@ -1600,7 +1601,7 @@ class Profile {
   }
 }
 
-/// Пользовательское правило маршрутизации (домен, суффикс, ключевое слово или IP/CIDR).
+/// Пользовательское правило маршрутизации (домены, IP, пакеты/процессы по regex, сеть и clash_mode).
 class CustomRule {
   const CustomRule({
     required this.id,
@@ -1612,10 +1613,12 @@ class CustomRule {
 
   final String id;
 
-  /// `domain_suffix`, `domain`, `domain_keyword`, `ip_cidr`.
+  /// `domain_suffix`, `domain`, `domain_keyword`, `ip_cidr`, `package_name_regex`,
+  /// `process_path_regex`, `wifi_ssid`, `wifi_bssid`, `network_type`,
+  /// `network_is_expensive`, `network_is_constrained`, `clash_mode`.
   final String type;
 
-  /// Значение (например `example.com` или `192.168.1.0/24`).
+  /// Значение (например `example.com`, `^com\.google\..*` или `true`).
   final String value;
 
   /// `proxy`, `direct`, `desync`, `block`.
@@ -2017,6 +2020,11 @@ class DnsSettings {
     this.ipv6 = false,
     this.strategy = 'prefer_ipv4',
     this.routeMode = 'split_ru',
+    this.optimistic = false,
+    this.serveStale = false,
+    this.storeRdrc = true,
+    this.matchResponseFallback = false,
+    this.corpDomains = const [],
   });
 
   /// Автоподбор по задержке.
@@ -2046,6 +2054,21 @@ class DnsSettings {
   /// Режим маршрутизации DNS: `split_ru`, `proxy`, `direct`.
   final String routeMode;
 
+  /// Мгновенно отдавать кэшированный DNS-ответ с фоновым обновлением (`dns.optimistic`).
+  final bool optimistic;
+
+  /// Отдавать устаревший DNS-ответ при сбое или таймауте резолвера (`dns.serve_stale`).
+  final bool serveStale;
+
+  /// Сохранять таблицу повторных DNS-проверок RDRC в `cache.db` (`experimental.cache_file.store_rdrc`).
+  final bool storeRdrc;
+
+  /// Проверять DNS-ответ прямого резолвера (`evaluate` + `match_response`) и переотправлять на защищённый сервер при подмене/ошибке.
+  final bool matchResponseFallback;
+
+  /// Корпоративные/внутренние домены для split-DNS через активный `openvpn` / `openconnect`.
+  final List<String> corpDomains;
+
   DnsSettings copyWith({
     bool? autoSelect,
     List<String>? servers,
@@ -2056,6 +2079,11 @@ class DnsSettings {
     bool? ipv6,
     String? strategy,
     String? routeMode,
+    bool? optimistic,
+    bool? serveStale,
+    bool? storeRdrc,
+    bool? matchResponseFallback,
+    List<String>? corpDomains,
   }) {
     return DnsSettings(
       autoSelect: autoSelect ?? this.autoSelect,
@@ -2067,6 +2095,11 @@ class DnsSettings {
       ipv6: ipv6 ?? this.ipv6,
       strategy: strategy ?? this.strategy,
       routeMode: routeMode ?? this.routeMode,
+      optimistic: optimistic ?? this.optimistic,
+      serveStale: serveStale ?? this.serveStale,
+      storeRdrc: storeRdrc ?? this.storeRdrc,
+      matchResponseFallback: matchResponseFallback ?? this.matchResponseFallback,
+      corpDomains: corpDomains ?? this.corpDomains,
     );
   }
 
@@ -2088,6 +2121,11 @@ class DnsSettings {
         'ipv6': ipv6,
         'strategy': strategy,
         'routeMode': routeMode,
+        'optimistic': optimistic,
+        'serveStale': serveStale,
+        'storeRdrc': storeRdrc,
+        'matchResponseFallback': matchResponseFallback,
+        if (corpDomains.isNotEmpty) 'corpDomains': corpDomains,
       };
 
   static DnsSettings fromJson(Map<String, dynamic> json) {
@@ -2113,6 +2151,14 @@ class DnsSettings {
       ipv6: json['ipv6'] == true,
       strategy: validStrategies.contains(rawStrategy) ? rawStrategy : 'prefer_ipv4',
       routeMode: (json['routeMode'] as String?) ?? 'split_ru',
+      optimistic: json['optimistic'] == true,
+      serveStale: json['serveStale'] == true,
+      storeRdrc: json['storeRdrc'] != false,
+      matchResponseFallback: json['matchResponseFallback'] == true,
+      corpDomains: ((json['corpDomains'] as List?) ?? const [])
+          .map((item) => item.toString().trim().toLowerCase())
+          .where((item) => item.isNotEmpty)
+          .toList(growable: false),
     );
   }
 }
@@ -3106,6 +3152,11 @@ class RuntimeConfig {
     this.proxyTlsFragment = false,
     this.balancer = const BalancerSettings(),
     this.activeNetworkType = '',
+    this.trustedWifiSsids = const [],
+    this.trustedWifiBssids = const [],
+    this.trustedWifiDirectRule = false,
+    this.directOnExpensive = false,
+    this.directOnConstrained = false,
   });
 
   final Profile profile;
@@ -3197,6 +3248,21 @@ class RuntimeConfig {
 
   /// Активный тип сети (`'wifi'`, `'cellular'` или `''`) для фильтрации кандидатов балансировщика.
   final String activeNetworkType;
+
+  /// Доверенные SSID Wi-Fi сетей.
+  final List<String> trustedWifiSsids;
+
+  /// Доверенные BSSID (MAC-адреса точек доступа) Wi-Fi сетей.
+  final List<String> trustedWifiBssids;
+
+  /// Направлять трафик доверенных Wi-Fi сетей в `direct` правилом ядра без остановки туннеля.
+  final bool trustedWifiDirectRule;
+
+  /// Направлять трафик в `direct` на лимитных / тарифицируемых сетях (`network_is_expensive`).
+  final bool directOnExpensive;
+
+  /// Направлять трафик в `direct` в режиме экономии трафика ОС (`network_is_constrained`).
+  final bool directOnConstrained;
 
   /// Есть ли хоть один источник серверов или активный режим DPI.
   bool get hasSources =>
@@ -3612,13 +3678,13 @@ class RuntimeConfig {
 
     if (dns.routeMode == 'split_ru') {
       dnsRules.add({
-        'domain_suffix': ['ru', 'su', 'xn--p1ai', 'xn--p1acf', 'xn--80asehdb', 'xn--80aswg', 'xn--c1avg', 'xn--d1acj3b'],
+        'domain_suffix': const ['ru', 'su', 'xn--p1ai', 'xn--p1acf', 'xn--80asehdb', 'xn--80aswg', 'xn--c1avg', 'xn--d1acj3b'],
         'action': 'route',
         'server': directTag,
       });
     }
 
-    // Per-app маршруты — самый высокий приоритет, идут до общих правил.
+    // Per-app маршруты — высокий приоритет, идут до общих правил.
     // Группируем пакеты по outbound-тегу для компактности конфига.
     final appRouteGroups = <String, List<String>>{};
     appRoutes.forEach((pkg, outbound) {
@@ -3634,30 +3700,145 @@ class RuntimeConfig {
       });
     });
 
+    if (trustedWifiDirectRule) {
+      final cleanSsids = trustedWifiSsids
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false);
+      final cleanBssids = trustedWifiBssids
+          .map((b) => b.trim().toLowerCase())
+          .where((b) => b.isNotEmpty)
+          .toList(growable: false);
+      if (cleanSsids.isNotEmpty) {
+        routeRules.add({
+          'wifi_ssid': cleanSsids,
+          'action': 'route',
+          'outbound': 'direct',
+        });
+      }
+      if (cleanBssids.isNotEmpty) {
+        routeRules.add({
+          'wifi_bssid': cleanBssids,
+          'action': 'route',
+          'outbound': 'direct',
+        });
+      }
+    }
+    if (directOnExpensive) {
+      routeRules.add({
+        'network_is_expensive': true,
+        'action': 'route',
+        'outbound': 'direct',
+      });
+    }
+    if (directOnConstrained) {
+      routeRules.add({
+        'network_is_constrained': true,
+        'action': 'route',
+        'outbound': 'direct',
+      });
+    }
+
     // Пользовательские правила (Custom Rules) имеют высокий приоритет.
     for (final rule in customRules) {
       if (!rule.enabled || rule.value.trim().isEmpty) continue;
       final val = rule.value.trim();
       final action = resolveOutbound(rule.action);
-      final key = switch (rule.type) {
-        'domain' => 'domain',
-        'domain_keyword' => 'domain_keyword',
-        'ip_cidr' => 'ip_cidr',
-        _ => 'domain_suffix',
-      };
-      if (key != 'ip_cidr' &&
-          (action == 'direct' || (!effectiveFakeIp && action == 'desync'))) {
-        dnsRules.add({
-          key: [val],
-          'action': 'route',
-          'server': directTag,
-        });
+      switch (rule.type) {
+        case 'network_is_expensive':
+        case 'network_is_constrained':
+          final normalized = val.toLowerCase();
+          final flag = normalized != 'false' && normalized != '0' && normalized != 'no';
+          if (action == 'direct' && !effectiveFakeIp) {
+            dnsRules.add({
+              rule.type: flag,
+              'action': 'route',
+              'server': directTag,
+            });
+          }
+          routeRules.add({
+            rule.type: flag,
+            'action': 'route',
+            'outbound': action,
+          });
+          break;
+        case 'wifi_ssid':
+        case 'wifi_bssid':
+        case 'network_type':
+          final values = val
+              .split(',')
+              .map((v) => v.trim())
+              .where((v) => v.isNotEmpty)
+              .map((v) => rule.type == 'wifi_ssid' ? v : v.toLowerCase())
+              .toList(growable: false);
+          if (values.isEmpty) continue;
+          if (action == 'direct' && !effectiveFakeIp) {
+            dnsRules.add({
+              rule.type: values,
+              'action': 'route',
+              'server': directTag,
+            });
+          }
+          routeRules.add({
+            rule.type: values,
+            'action': 'route',
+            'outbound': action,
+          });
+          break;
+        case 'package_name_regex':
+        case 'process_path_regex':
+          if (action == 'direct' && !effectiveFakeIp) {
+            dnsRules.add({
+              rule.type: [val],
+              'action': 'route',
+              'server': directTag,
+            });
+          }
+          routeRules.add({
+            rule.type: [val],
+            'action': 'route',
+            'outbound': action,
+          });
+          break;
+        case 'clash_mode':
+          final modeSlug = val
+              .toLowerCase()
+              .replaceAll(RegExp(r'[^a-z0-9_-]'), '');
+          if (modeSlug.isEmpty || modeSlug.length > 32) continue;
+          if (action == 'direct' && !effectiveFakeIp) {
+            dnsRules.add({
+              'clash_mode': modeSlug,
+              'action': 'route',
+              'server': directTag,
+            });
+          }
+          routeRules.add({
+            'clash_mode': modeSlug,
+            'action': 'route',
+            'outbound': action,
+          });
+          break;
+        default:
+          final key = switch (rule.type) {
+            'domain' => 'domain',
+            'domain_keyword' => 'domain_keyword',
+            'ip_cidr' => 'ip_cidr',
+            _ => 'domain_suffix',
+          };
+          if (key != 'ip_cidr' &&
+              (action == 'direct' || (!effectiveFakeIp && action == 'desync'))) {
+            dnsRules.add({
+              key: [val],
+              'action': 'route',
+              'server': directTag,
+            });
+          }
+          routeRules.add({
+            key: [key == 'ip_cidr' && !val.contains('/') ? '$val/32' : val],
+            'action': 'route',
+            'outbound': action,
+          });
       }
-      routeRules.add({
-        key: [key == 'ip_cidr' && !val.contains('/') ? '$val/32' : val],
-        'action': 'route',
-        'outbound': action,
-      });
     }
 
     // Резолверы, работающие по обычному UDP, должны ходить напрямую, иначе
@@ -3855,18 +4036,98 @@ class RuntimeConfig {
       });
     }
 
+    const corpDnsTagOpenVpn = 'dns-openvpn';
+    const corpDnsTagOpenConnect = 'dns-openconnect';
+    final corpExcludedDnsTags = <String>{
+      directTag,
+      localDnsTag,
+      'dns-fakeip',
+      corpDnsTagOpenVpn,
+      corpDnsTagOpenConnect,
+    };
+
+    final safeRemoteDnsTag = dnsServers
+        .map((server) => server['tag'] as String)
+        .firstWhere(
+          (tag) =>
+              !tag.startsWith(bootstrapTag) && !corpExcludedDnsTags.contains(tag),
+          orElse: () => bootstrapTag,
+        );
+
     final finalTag = (!hasProxy || dns.routeMode == 'direct')
         ? directTag
-        : dnsServers
-            .map((server) => server['tag'] as String)
-            .firstWhere(
-              (tag) =>
-                  !tag.startsWith(bootstrapTag) &&
-                  tag != directTag &&
-                  tag != localDnsTag &&
-                  tag != 'dns-fakeip',
-              orElse: () => bootstrapTag,
-            );
+        : safeRemoteDnsTag;
+
+    if (dns.matchResponseFallback && safeRemoteDnsTag != directTag) {
+      const spoofedAnswerPatterns = [
+        r'(^|\s)127\.0\.0\.1(\s|$)',
+        r'(^|\s)0\.0\.0\.0(\s|$)',
+        r'(^|\s)::1(\s|$)',
+      ];
+      if (dns.routeMode == 'split_ru') {
+        const ruSuffixes = [
+          'ru',
+          'su',
+          'xn--p1ai',
+          'xn--p1acf',
+          'xn--80asehdb',
+          'xn--80aswg',
+          'xn--c1avg',
+          'xn--d1acj3b',
+        ];
+        final splitIdx = dnsRules.indexWhere(
+          (r) => r['server'] == directTag && r['domain_suffix'] is List,
+        );
+        if (splitIdx >= 0) {
+          dnsRules.removeAt(splitIdx);
+          dnsRules.insertAll(splitIdx, [
+            {
+              'domain_suffix': ruSuffixes,
+              'action': 'evaluate',
+              'server': directTag,
+            },
+            {
+              'domain_suffix': ruSuffixes,
+              'match_response': true,
+              'response_rcode': const ['NXDOMAIN', 'SERVFAIL', 'REFUSED'],
+              'action': 'route',
+              'server': safeRemoteDnsTag,
+            },
+            {
+              'domain_suffix': ruSuffixes,
+              'match_response': true,
+              'response_answer': spoofedAnswerPatterns,
+              'action': 'route',
+              'server': safeRemoteDnsTag,
+            },
+            {
+              'domain_suffix': ruSuffixes,
+              'action': 'route',
+              'server': directTag,
+            },
+          ]);
+        }
+      } else if (dns.routeMode == 'direct' && !effectiveFakeIp) {
+        dnsRules.insertAll(0, [
+          {
+            'action': 'evaluate',
+            'server': directTag,
+          },
+          {
+            'match_response': true,
+            'response_rcode': const ['NXDOMAIN', 'SERVFAIL', 'REFUSED'],
+            'action': 'route',
+            'server': safeRemoteDnsTag,
+          },
+          {
+            'match_response': true,
+            'response_answer': spoofedAnswerPatterns,
+            'action': 'route',
+            'server': safeRemoteDnsTag,
+          },
+        ]);
+      }
+    }
 
     final subEntries = <Map<String, dynamic>>[];
     final subTags = <String>[];
@@ -4068,6 +4329,94 @@ class RuntimeConfig {
       finalOutbound = 'direct';
     }
 
+    if (hasDesyncRules ||
+        routingMode == RoutingMode.rules ||
+        routingMode == RoutingMode.global ||
+        routingMode == RoutingMode.bypass) {
+      final insertPos = routeRules.indexWhere(
+        (r) =>
+            r['action'] != 'sniff' &&
+            r['protocol'] != 'dns' &&
+            r['outbound'] != 'direct',
+      );
+      final modeRules = <Map<String, dynamic>>[
+        {'clash_mode': 'direct', 'action': 'route', 'outbound': 'direct'},
+        if (hasProxy) {'clash_mode': 'global', 'action': 'route', 'outbound': 'proxy'},
+      ];
+      if (insertPos >= 0) {
+        routeRules.insertAll(insertPos, modeRules);
+      } else {
+        routeRules.addAll(modeRules);
+      }
+    }
+
+    final cleanCorpDomains = dns.corpDomains
+        .map((d) => d.trim().toLowerCase())
+        .where((d) => d.isNotEmpty)
+        .toList(growable: false);
+    if (cleanCorpDomains.isNotEmpty) {
+      String? openVpnEpTag;
+      for (final ep in endpoints) {
+        if ((ep['type'] ?? '').toString() == 'openvpn-client') {
+          openVpnEpTag = (ep['tag'] ?? '').toString();
+          if (openVpnEpTag.isNotEmpty) break;
+        }
+      }
+      String? openConnectTag;
+      for (final out in outbounds) {
+        if ((out['type'] ?? '').toString() == 'openconnect') {
+          openConnectTag = (out['tag'] ?? '').toString();
+          if (openConnectTag.isNotEmpty) break;
+        }
+      }
+      String? corpServerTag;
+      if (openVpnEpTag != null && openVpnEpTag.isNotEmpty) {
+        corpServerTag = corpDnsTagOpenVpn;
+        dnsServers.add({
+          'type': 'openvpn',
+          'tag': corpDnsTagOpenVpn,
+          'endpoint': openVpnEpTag,
+          'accept_default_resolvers': true,
+        });
+      } else if (openConnectTag != null && openConnectTag.isNotEmpty) {
+        corpServerTag = corpDnsTagOpenConnect;
+        dnsServers.add({
+          'type': 'openconnect',
+          'tag': corpDnsTagOpenConnect,
+          'endpoint': openConnectTag,
+          'accept_default_resolvers': true,
+        });
+      }
+      if (corpServerTag != null) {
+        dnsRules.insert(0, {
+          'domain_suffix': cleanCorpDomains,
+          'action': 'route',
+          'server': corpServerTag,
+        });
+      }
+    }
+
+    if (!effectiveFakeIp) {
+      dnsRules.insert(0, {
+        'clash_mode': 'direct',
+        'action': 'route',
+        'server': directTag,
+      });
+      if (hasProxy && finalTag != directTag) {
+        dnsRules.insert(1, {
+          'clash_mode': 'global',
+          'action': 'route',
+          'server': finalTag,
+        });
+      }
+    }
+
+    final defaultClashMode = switch (routingMode) {
+      RoutingMode.global => 'global',
+      RoutingMode.bypass => 'direct',
+      RoutingMode.rules || RoutingMode.desync => 'rule',
+    };
+
     final cacheFilePath = filesDir.isNotEmpty ? '$filesDir/cache.db' : 'cache.db';
 
     return {
@@ -4078,9 +4427,12 @@ class RuntimeConfig {
           'path': cacheFilePath,
           'store_dns': true,
           if (effectiveFakeIp) 'store_fakeip': true,
+          if (dns.storeRdrc) 'store_rdrc': true,
+          if (dns.storeRdrc) 'rdrc_timeout': '7d',
         },
         'clash_api': {
           'external_controller': '127.0.0.1:19090',
+          'default_mode': defaultClashMode,
         },
       },
       'dns': {
@@ -4089,6 +4441,8 @@ class RuntimeConfig {
         'final': finalTag,
         'strategy': dns.strategy,
         'reverse_mapping': true,
+        if (dns.optimistic) 'optimistic': true,
+        if (dns.serveStale) 'serve_stale': true,
       },
       'inbounds': [
         if (!proxyOnly)

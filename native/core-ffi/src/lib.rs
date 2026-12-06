@@ -27,8 +27,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 #[cfg(unix)]
 use jni::objects::JValue;
-use jni::objects::{JObject, JString};
-use jni::sys::{jboolean, jint, jstring};
+use jni::objects::{JByteArray, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jstring};
 use jni::{Env, EnvUnowned};
 #[cfg(unix)]
 use jni::{jni_sig, jni_str};
@@ -490,6 +490,75 @@ pub extern "system" fn Java_org_tachyon_vpn_TachyonCore_parseSubscription<'calle
                 .to_string(),
             };
             make_jstring(env, &answer)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `setNetworkState(json: String): Int` — update active network metadata
+/// (`network_type`, `is_expensive`, `is_constrained`, `wifi_ssid`, `wifi_bssid`).
+/// Returns 0 on success, -1 with detail in `lastError()`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_tachyon_vpn_TachyonCore_setNetworkState<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    json: JString<'caller>,
+) -> jint {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jint> {
+            let raw = read_string(env, &json)?;
+            match core_runtime::network_state::set_from_json(&raw) {
+                Ok(_) => Ok(0),
+                Err(err) => {
+                    set_last_error(err);
+                    Ok(-1)
+                }
+            }
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `setUidPackages(json: String): Int` — update the UID-to-package-name map.
+/// Returns the number of mapped entries (>= 0), or -1 with detail in `lastError()`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_tachyon_vpn_TachyonCore_setUidPackages<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    json: JString<'caller>,
+) -> jint {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jint> {
+            let raw = read_string(env, &json)?;
+            match core_runtime::network_state::set_uid_packages_from_json(&raw) {
+                Ok(count) => Ok(jint::try_from(count).unwrap_or(jint::MAX)),
+                Err(err) => {
+                    set_last_error(err);
+                    Ok(-1)
+                }
+            }
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `applyDelta(base: ByteArray, patch: ByteArray): ByteArray?` — apply a TDLT
+/// binary ruleset patch. Returns `null` with detail in `lastError()` on failure.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_tachyon_vpn_TachyonCore_applyDelta<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    base: JByteArray<'caller>,
+    patch: JByteArray<'caller>,
+) -> jbyteArray {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jbyteArray> {
+            let base_bytes = env.convert_byte_array(&base)?;
+            let patch_bytes = env.convert_byte_array(&patch)?;
+            match core_runtime::route::mmap_set::delta::apply_delta(&base_bytes, &patch_bytes) {
+                Ok(out) => Ok(env.byte_array_from_slice(&out)?.into_raw()),
+                Err(err) => {
+                    set_last_error(err.to_string());
+                    Ok(std::ptr::null_mut())
+                }
+            }
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

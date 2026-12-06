@@ -2296,54 +2296,78 @@ class _QuickRoutingBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     final current = controller.settings.routingMode;
+    final customClashModes = controller.clashModeList
+        .where((m) => m != 'rule' && m != 'global' && m != 'direct')
+        .toList(growable: false);
 
     return HairlineCard(
       padding: const EdgeInsets.all(6),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          for (final mode in RoutingMode.values)
-            Expanded(
-              child: FocusableTap(
-                borderRadius: BorderRadius.circular(8),
-                focusBorderColor:
-                    mode == RoutingMode.desync ? tokens.warning : tokens.accent,
-                onTap: () => controller.setRoutingMode(mode),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-                  decoration: BoxDecoration(
-                    color: current == mode
-                        ? (mode == RoutingMode.desync
-                            ? tokens.warning.withValues(alpha: 0.16)
-                            : tokens.accent.withValues(alpha: 0.16))
-                        : Colors.transparent,
+          Row(
+            children: [
+              for (final mode in RoutingMode.values)
+                Expanded(
+                  child: FocusableTap(
                     borderRadius: BorderRadius.circular(8),
-                    border: current == mode
-                        ? Border.all(
-                            color: mode == RoutingMode.desync
-                                ? tokens.warning.withValues(alpha: 0.5)
-                                : tokens.accent.withValues(alpha: 0.5),
-                          )
-                        : null,
-                  ),
-                  child: Text(
-                    mode == RoutingMode.bypass ? 'Исключения' : mode.label,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight:
-                          current == mode ? FontWeight.w600 : FontWeight.w400,
-                      color: current == mode
-                          ? (mode == RoutingMode.desync
-                              ? tokens.warning
-                              : tokens.accent)
-                          : tokens.muted,
+                    focusBorderColor:
+                        mode == RoutingMode.desync ? tokens.warning : tokens.accent,
+                    onTap: () => controller.setRoutingMode(mode),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                      decoration: BoxDecoration(
+                        color: current == mode
+                            ? (mode == RoutingMode.desync
+                                ? tokens.warning.withValues(alpha: 0.16)
+                                : tokens.accent.withValues(alpha: 0.16))
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(8),
+                        border: current == mode
+                            ? Border.all(
+                                color: mode == RoutingMode.desync
+                                    ? tokens.warning.withValues(alpha: 0.5)
+                                    : tokens.accent.withValues(alpha: 0.5),
+                              )
+                            : null,
+                      ),
+                      child: Text(
+                        mode == RoutingMode.bypass ? 'Исключения' : mode.label,
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight:
+                              current == mode ? FontWeight.w600 : FontWeight.w400,
+                          color: current == mode
+                              ? (mode == RoutingMode.desync
+                                  ? tokens.warning
+                                  : tokens.accent)
+                              : tokens.muted,
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
+            ],
+          ),
+          if (customClashModes.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final slug in customClashModes)
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(slug, style: const TextStyle(fontSize: 11)),
+                    selected: controller.clashMode == slug,
+                    onSelected: (_) => controller.setClashMode(slug),
+                  ),
+              ],
             ),
+          ],
         ],
       ),
     );

@@ -237,6 +237,7 @@ class ListsEntry {
     required this.subnetCount,
     this.trsPath = '',
     this.sha256Trs = '',
+    this.sizeTrs = 0,
   });
 
   final String id;
@@ -258,6 +259,9 @@ class ListsEntry {
 
   /// Ожидаемая SHA-256 файла `.trs`.
   final String sha256Trs;
+
+  /// Размер файла `.trs` в байтах.
+  final int sizeTrs;
 
   /// Человеческое название группы.
   String get groupLabel => switch (group) {
@@ -291,10 +295,15 @@ class ListsEntry {
       title: (json['title'] as String?) ?? '',
       description: (json['description'] as String?) ?? '',
       recommendedAction: (json['recommended_action'] as String?) ?? 'proxy',
-      domainCount: (counts['domain_suffix'] as num?)?.toInt() ?? 0,
-      subnetCount: (counts['ipv4_cidr'] as num?)?.toInt() ?? 0,
+      domainCount:
+          ((counts['domain'] as num?)?.toInt() ?? 0) +
+          ((counts['domain_suffix'] as num?)?.toInt() ?? 0),
+      subnetCount:
+          ((counts['ipv4_cidr'] as num?)?.toInt() ?? 0) +
+          ((counts['ipv6_cidr'] as num?)?.toInt() ?? 0),
       trsPath: ((json['files'] as Map<String, dynamic>?)?['trs'] as String?) ?? '',
       sha256Trs: (json['sha256_trs'] as String?) ?? '',
+      sizeTrs: (json['size_trs'] as num?)?.toInt() ?? 0,
     );
   }
 }

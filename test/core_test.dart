@@ -3163,6 +3163,43 @@ tun-mtu 1480
       expect(onMixed['listen_port'], 2080);
     });
   });
+
+  group('ListsEntry', () {
+    test('fromJson суммирует domain + domain_suffix, ipv4_cidr + ipv6_cidr и читает size_trs', () {
+      final full = ListsEntry.fromJson({
+        'id': 'aws',
+        'group': 'infra',
+        'kind': 'mixed',
+        'title': 'AWS',
+        'description': 'Amazon Web Services',
+        'recommended_action': 'proxy',
+        'counts': {
+          'domain': 3,
+          'domain_suffix': 12,
+          'ipv4_cidr': 100,
+          'ipv6_cidr': 40,
+        },
+        'files': {'trs': 'release/trs/aws.trs'},
+        'sha256_trs': 'abc123',
+        'size_trs': 4096,
+      });
+
+      expect(full.id, 'aws');
+      expect(full.domainCount, 15);
+      expect(full.subnetCount, 140);
+      expect(full.sizeTrs, 4096);
+      expect(full.trsPath, 'release/trs/aws.trs');
+      expect(full.sha256Trs, 'abc123');
+
+      final minimal = ListsEntry.fromJson({
+        'id': 'legacy',
+        'counts': {'domain_suffix': 5, 'ipv4_cidr': 2},
+      });
+      expect(minimal.domainCount, 5);
+      expect(minimal.subnetCount, 2);
+      expect(minimal.sizeTrs, 0);
+    });
+  });
 }
 
 DnsResult _result(

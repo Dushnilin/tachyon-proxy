@@ -426,7 +426,7 @@ void main() {
           'status' => <String, dynamic>{'status': 'connected', 'error': '', 'server': 'TS'},
           'stats' => jsonEncode({'running': true, 'up': 100, 'down': 200, 'connections': 1}),
           'version' => '0.6.0',
-          'appVersion' => '0.2.3',
+          'appVersion' => '0.2.4',
           'networkInfo' => 'wifi',
           'wifiInfo' => <String, dynamic>{
             'ssid': 'LabWiFi',

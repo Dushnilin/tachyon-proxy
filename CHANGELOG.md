@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.4]
+
+### Изменения и улучшения
+- **Инкрементальные дельта-обновления списков (`TDLT`)**: загрузка бинарных дельт `*.trs.delta` с проверкой SHA-256 базы/патча/результата и автоматическим откатом на полный `.trs` для экономии мобильного трафика.
+- **`DNS` и корпоративные туннели**: добавлены `optimistic`, `serve_stale`, сохранение отклонённых ответов (`store_rdrc`), правила `match_response` (`response_rcode` / `response_answer`), split-DNS поверх `openvpn` / `openconnect` и поддержка профиля `OpenConnect` (`globalprotect`).
+- **Доверенный Wi-Fi и маршрутизация по состоянию сети и приложениям**: нативные JNI/C-ABI перехватчики `wifi_ssid`, `wifi_bssid`, `network_type`, `network_is_expensive`, `network_is_constrained` и `uid -> package_name`, плюс правила `package_name_regex` / `process_path_regex`.
+- **Динамическое управление и live-мониторинг**: переключение режимов `clash_mode` без перезапуска ядра (`PATCH /configs`), перевод экранов трафика, соединений и логов на live WebSocket-стримы (`/traffic`, `/connections`, `/logs`), а также проверка пиров Tailscale (`GET /tailscale/{name}/ping`).
+- **Синхронизация с `tachyon-core 0.7.4-rc.6`**: обновлены нативные привязки `core-ffi` для Android и iOS.
+
 ## [0.2.3]
 
 ### Изменения и исправления

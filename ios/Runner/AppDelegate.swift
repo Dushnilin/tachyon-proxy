@@ -49,6 +49,8 @@ import UniformTypeIdentifiers
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        setenv("TACHYON_WORKERS", "2", 0)
+        setenv("TOKIO_WORKER_THREADS", "2", 0)
         Self.shared = self
         startNetworkMonitor()
 

@@ -36,6 +36,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        setenv("TACHYON_WORKERS", "2", 0)
+        setenv("TOKIO_WORKER_THREADS", "2", 0)
         let protoConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let rawConfig = (options?["config"] as? String)
             ?? (protoConfig?["config"] as? String)

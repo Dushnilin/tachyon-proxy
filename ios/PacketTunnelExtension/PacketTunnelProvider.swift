@@ -18,6 +18,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var baselineDownBytes: UInt64 = 0
     private var lastErrorMessage: String = ""
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var pendingStartWork: (() -> Void)?
+    private var pendingStartTimeout: DispatchWorkItem?
 
     private var workingDirectory: URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId) {
@@ -60,13 +62,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ?? (protoConfig?["proxyOnly"] as? NSNumber)?.boolValue
             ?? false
 
-        // Сохраняем переданные бинарные списки .trs (если App Group недоступна при sideload-подписи)
+        let awaitTrsSync = (options?["awaitTrsSync"] as? NSNumber)?.boolValue ?? false
+
+        // Сохраняем переданные бинарные списки .trs (если они уместились в providerConfiguration)
         if let trsFiles = protoConfig?["trsFiles"] as? [String: Data], !trsFiles.isEmpty {
             let listsDir = workingDirectory.appendingPathComponent("lists", isDirectory: true)
             try? FileManager.default.createDirectory(at: listsDir, withIntermediateDirectories: true)
             for (name, data) in trsFiles {
-                let dst = listsDir.appendingPathComponent(name)
-                try? data.write(to: dst, options: .atomic)
+                let safeName = URL(fileURLWithPath: name).lastPathComponent
+                if !safeName.isEmpty {
+                    let dst = listsDir.appendingPathComponent(safeName)
+                    try? data.write(to: dst, options: .atomic)
+                }
             }
         }
 
@@ -79,7 +86,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
 
-            self.engineQueue.async {
+            let launchCore: () -> Void = { [weak self] in
+                guard let self = self else { return }
                 let workDir = self.workingDirectory
                 FileManager.default.changeCurrentDirectoryPath(workDir.path)
 
@@ -133,6 +141,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.installMemoryPressureMonitor()
                 completionHandler(nil)
             }
+
+            self.engineQueue.async {
+                self.pendingStartTimeout?.cancel()
+                self.pendingStartTimeout = nil
+                self.pendingStartWork = nil
+
+                if awaitTrsSync {
+                    self.pendingStartWork = launchCore
+                    let timeout = DispatchWorkItem { [weak self] in
+                        guard let self = self, let work = self.pendingStartWork else { return }
+                        self.pendingStartWork = nil
+                        self.pendingStartTimeout = nil
+                        self.appendLogLine("[WARN] trsCommit timeout; starting with cached lists")
+                        work()
+                    }
+                    self.pendingStartTimeout = timeout
+                    self.engineQueue.asyncAfter(deadline: .now() + 25.0, execute: timeout)
+                } else {
+                    launchCore()
+                }
+            }
         }
     }
 
@@ -141,6 +170,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         engineQueue.async {
+            self.pendingStartTimeout?.cancel()
+            self.pendingStartTimeout = nil
+            self.pendingStartWork = nil
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
             self.memoryPressureSource?.cancel()
@@ -257,6 +289,86 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let reply: [String: Any] = ["ok": rc == 0, "error": err]
                 let data = try? JSONSerialization.data(withJSONObject: reply)
                 completionHandler(data)
+            }
+
+        case "trsHas":
+            engineQueue.async {
+                let listsDir = self.workingDirectory.appendingPathComponent("lists", isDirectory: true)
+                let fm = FileManager.default
+                var filesMeta: [String: [String: Any]] = [:]
+                if let items = try? fm.contentsOfDirectory(at: listsDir, includingPropertiesForKeys: nil) {
+                    for url in items where url.pathExtension.lowercased() == "trs" {
+                        if let fileData = try? Data(contentsOf: url) {
+                            filesMeta[url.lastPathComponent] = [
+                                "size": fileData.count,
+                                "hash": Self.fnv1a64Hex(fileData),
+                            ]
+                        }
+                    }
+                }
+                let reply: [String: Any] = ["ok": true, "files": filesMeta]
+                completionHandler(try? JSONSerialization.data(withJSONObject: reply))
+            }
+
+        case "trsPutChunk":
+            let rawName = (obj["name"] as? String) ?? ""
+            let safeName = URL(fileURLWithPath: rawName).lastPathComponent
+            let offset = (obj["offset"] as? NSNumber)?.intValue ?? 0
+            let b64 = (obj["data"] as? String) ?? ""
+            let eof = (obj["eof"] as? Bool) ?? false
+            engineQueue.async {
+                guard !safeName.isEmpty,
+                      safeName == rawName,
+                      !safeName.contains(".."),
+                      let chunk = Data(base64Encoded: b64) else {
+                    let reply: [String: Any] = ["ok": false, "error": "Некорректный чанк списка .trs"]
+                    completionHandler(try? JSONSerialization.data(withJSONObject: reply))
+                    return
+                }
+                let listsDir = self.workingDirectory.appendingPathComponent("lists", isDirectory: true)
+                let fm = FileManager.default
+                do {
+                    try fm.createDirectory(at: listsDir, withIntermediateDirectories: true)
+                    let partURL = listsDir.appendingPathComponent("\(safeName).part")
+                    if offset == 0 {
+                        try chunk.write(to: partURL, options: .atomic)
+                    } else {
+                        if !fm.fileExists(atPath: partURL.path) {
+                            fm.createFile(atPath: partURL.path, contents: nil)
+                        }
+                        let handle = try FileHandle(forWritingTo: partURL)
+                        defer { try? handle.close() }
+                        try handle.seek(toOffset: UInt64(max(0, offset)))
+                        try handle.write(contentsOf: chunk)
+                    }
+                    if eof {
+                        let dstURL = listsDir.appendingPathComponent(safeName)
+                        if fm.fileExists(atPath: dstURL.path) {
+                            try? fm.removeItem(at: dstURL)
+                        }
+                        try fm.moveItem(at: partURL, to: dstURL)
+                    }
+                    let reply: [String: Any] = ["ok": true]
+                    completionHandler(try? JSONSerialization.data(withJSONObject: reply))
+                } catch {
+                    let reply: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                    completionHandler(try? JSONSerialization.data(withJSONObject: reply))
+                }
+            }
+
+        case "trsCommit":
+            engineQueue.async {
+                self.pendingStartTimeout?.cancel()
+                self.pendingStartTimeout = nil
+                if let work = self.pendingStartWork {
+                    self.pendingStartWork = nil
+                    work()
+                }
+                let reply: [String: Any] = [
+                    "ok": self.lastErrorMessage.isEmpty,
+                    "error": self.lastErrorMessage,
+                ]
+                completionHandler(try? JSONSerialization.data(withJSONObject: reply))
             }
 
         case "networkState":
@@ -617,6 +729,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         session.dataTask(with: req) { _, _, _ in
             session.finishTasksAndInvalidate()
         }.resume()
+    }
+
+    private static func fnv1a64Hex(_ data: Data) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
     }
 
     private func makeError(_ message: String) -> NSError {

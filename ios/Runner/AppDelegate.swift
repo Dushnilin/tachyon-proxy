@@ -580,6 +580,24 @@ import UniformTypeIdentifiers
             proto.providerBundleIdentifier = "\(baseBundleId).PacketTunnel"
             proto.serverAddress = serverName.isEmpty ? "Tachyon" : serverName
             let initialNetworkJson = self.buildNetworkStateJson()
+            let trsTotalBytes = trsFiles.values.reduce(0) { $0 + $1.count }
+            let configBytes = config.utf8.count
+            // iOS ограничивает NETunnelProviderProtocol.providerConfiguration размером 524 288 байт (512 КиБ).
+            // Встраиваем .trs в providerConfiguration только если итоговый профиль гарантированно маленький;
+            // иначе передаём .trs чанками по sendProviderMessage с кэшированием на стороне расширения.
+            let inlineTrsInPrefs = !trsFiles.isEmpty && (configBytes + trsTotalBytes <= 256 * 1024)
+            let needsChunkedTrsSync = !trsFiles.isEmpty && !inlineTrsInPrefs
+
+            if configBytes > 480 * 1024 {
+                let kib = (configBytes + 1023) / 1024
+                result(
+                    "Конфигурация VPN-профиля iOS слишком велика (\(kib) КиБ при лимите 512 КиБ). "
+                    + "Выберите один сервер вместо «Автовыбор (все серверы)», уменьшите число пользовательских правил "
+                    + "или используйте сборку с App Groups (ключ TachyonAppGroupIdentifier)."
+                )
+                return
+            }
+
             var providerConfig: [String: Any] = [
                 "config": config,
                 "serverName": serverName,
@@ -587,7 +605,7 @@ import UniformTypeIdentifiers
                 "proxyOnly": proxyOnly,
                 "networkStateJson": initialNetworkJson,
             ]
-            if !trsFiles.isEmpty {
+            if inlineTrsInPrefs {
                 providerConfig["trsFiles"] = trsFiles
             }
             proto.providerConfiguration = providerConfig
@@ -599,7 +617,17 @@ import UniformTypeIdentifiers
 
             manager.saveToPreferences { saveError in
                 if let saveError = saveError {
-                    result("Не удалось сохранить VPN-профиль iOS: \(saveError.localizedDescription)")
+                    let desc = saveError.localizedDescription
+                    if desc.localizedCaseInsensitiveContains("too large") || desc.contains("524288") {
+                        let kib = (configBytes + 1023) / 1024
+                        result(
+                            "VPN-профиль iOS превышает системный лимит 512 КиБ (размер конфигурации: \(kib) КиБ). "
+                            + "Уменьшите число серверов в автовыборе, отключите лишние локальные списки правил "
+                            + "или подпишите приложение и PacketTunnelExtension с общей App Group."
+                        )
+                    } else {
+                        result("Не удалось сохранить VPN-профиль iOS: \(desc)")
+                    }
                     return
                 }
                 manager.loadFromPreferences { loadError in
@@ -607,46 +635,76 @@ import UniformTypeIdentifiers
                         result("Не удалось перезагрузить VPN-профиль iOS: \(loadError.localizedDescription)")
                         return
                     }
-                    let startOpts: [String: NSObject] = [
+                    var startOpts: [String: NSObject] = [
                         "config": config as NSString,
                         "mtu": NSNumber(value: mtu),
                         "proxyOnly": NSNumber(value: proxyOnly),
                         "networkStateJson": initialNetworkJson as NSString,
                     ]
+                    if needsChunkedTrsSync {
+                        startOpts["awaitTrsSync"] = NSNumber(value: true)
+                    }
+
+                    let startAndMaybeSync: () -> Void = {
+                        do {
+                            try manager.connection.startVPNTunnel(options: startOpts)
+                            self.currentProxyOnly = proxyOnly
+                            if needsChunkedTrsSync,
+                               let session = manager.connection as? NETunnelProviderSession {
+                                self.syncTrsFilesToExtension(
+                                    trsFiles: trsFiles,
+                                    session: session,
+                                    commitStart: true
+                                ) { syncErr in
+                                    result(syncErr)
+                                }
+                            } else {
+                                result(nil)
+                            }
+                        } catch {
+                            result("Не удалось запустить туннель iOS: \(error.localizedDescription)")
+                        }
+                    }
+
                     let stopAndStart = {
                         manager.connection.stopVPNTunnel()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            do {
-                                try manager.connection.startVPNTunnel(options: startOpts)
-                                self.currentProxyOnly = proxyOnly
-                                result(nil)
-                            } catch {
-                                result("Не удалось перезапустить туннель iOS: \(error.localizedDescription)")
-                            }
+                            startAndMaybeSync()
                         }
                     }
 
                     if manager.connection.status == .connected,
                        previousProxyOnly == proxyOnly,
                        let session = manager.connection as? NETunnelProviderSession {
-                        self.sendExtensionCommand(["cmd": "reload", "config": config], session: session) { reply in
-                            if (reply?["ok"] as? Bool) == true {
-                                self.currentProxyOnly = proxyOnly
-                                result(nil)
-                            } else {
-                                stopAndStart()
+                        let sendReload = {
+                            self.sendExtensionCommand(["cmd": "reload", "config": config], session: session) { reply in
+                                if (reply?["ok"] as? Bool) == true {
+                                    self.currentProxyOnly = proxyOnly
+                                    result(nil)
+                                } else {
+                                    stopAndStart()
+                                }
                             }
+                        }
+                        if needsChunkedTrsSync {
+                            self.syncTrsFilesToExtension(
+                                trsFiles: trsFiles,
+                                session: session,
+                                commitStart: false
+                            ) { syncErr in
+                                if syncErr == nil {
+                                    sendReload()
+                                } else {
+                                    stopAndStart()
+                                }
+                            }
+                        } else {
+                            sendReload()
                         }
                     } else if manager.connection.status == .connected || manager.connection.status == .connecting {
                         stopAndStart()
                     } else {
-                        do {
-                            try manager.connection.startVPNTunnel(options: startOpts)
-                            self.currentProxyOnly = proxyOnly
-                            result(nil)
-                        } catch {
-                            result("Не удалось запустить туннель iOS: \(error.localizedDescription)")
-                        }
+                        startAndMaybeSync()
                     }
                 }
             }
@@ -769,6 +827,100 @@ import UniformTypeIdentifiers
         @unknown default:
             return "disconnected"
         }
+    }
+
+    private static func fnv1a64Hex(_ data: Data) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    private func syncTrsFilesToExtension(
+        trsFiles: [String: Data],
+        session: NETunnelProviderSession,
+        commitStart: Bool,
+        completion: @escaping (String?) -> Void
+    ) {
+        let sortedEntries = trsFiles.sorted { $0.key < $1.key }
+        var attempts = 0
+        let maxAttempts = 40
+
+        func pollExtensionReady() {
+            attempts += 1
+            self.sendExtensionCommand(["cmd": "trsHas"], session: session) { reply in
+                if let reply = reply, let remoteFiles = reply["files"] as? [String: [String: Any]] {
+                    var queue: [(String, Data)] = []
+                    for (name, data) in sortedEntries {
+                        let localHash = Self.fnv1a64Hex(data)
+                        if let meta = remoteFiles[name],
+                           let remoteSize = (meta["size"] as? NSNumber)?.intValue,
+                           let remoteHash = meta["hash"] as? String,
+                           remoteSize == data.count,
+                           remoteHash == localHash {
+                            continue
+                        }
+                        queue.append((name, data))
+                    }
+                    sendFile(at: 0, offset: 0, queue: queue)
+                    return
+                }
+                if attempts < maxAttempts {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        pollExtensionReady()
+                    }
+                } else {
+                    completion("Расширение PacketTunnel iOS не ответило на синхронизацию списков .trs")
+                }
+            }
+        }
+
+        let chunkSize = 96 * 1024
+        func sendFile(at index: Int, offset: Int, queue: [(String, Data)]) {
+            if index >= queue.count {
+                if commitStart {
+                    self.sendExtensionCommand(["cmd": "trsCommit"], session: session) { reply in
+                        if (reply?["ok"] as? Bool) == false {
+                            let err = (reply?["error"] as? String) ?? "Не удалось запустить ядро после передачи списков .trs"
+                            completion(err)
+                        } else {
+                            completion(nil)
+                        }
+                    }
+                } else {
+                    completion(nil)
+                }
+                return
+            }
+
+            let (name, data) = queue[index]
+            let end = min(offset + chunkSize, data.count)
+            let slice = data.subdata(in: offset..<end)
+            let isLast = end >= data.count
+            let payload: [String: Any] = [
+                "cmd": "trsPutChunk",
+                "name": name,
+                "offset": offset,
+                "data": slice.base64EncodedString(),
+                "eof": isLast,
+            ]
+            self.sendExtensionCommand(payload, session: session) { reply in
+                guard (reply?["ok"] as? Bool) == true else {
+                    let err = (reply?["error"] as? String) ?? "Ошибка передачи списка \(name) в PacketTunnel"
+                    completion(err)
+                    return
+                }
+                if isLast {
+                    sendFile(at: index + 1, offset: 0, queue: queue)
+                } else {
+                    sendFile(at: index, offset: end, queue: queue)
+                }
+            }
+        }
+
+        pollExtensionReady()
     }
 
     private func sendExtensionCommand(

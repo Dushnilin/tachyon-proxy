@@ -25,9 +25,9 @@ com.apple.developer.networking.networkextension = ["packet-tunnel-provider"]
 3. Право `com.apple.security.application-groups` (`group.app.tachyon.proxy`) **не обязательно**. Если его нет в вашем `.mobileprovision`, `tachyon-ios-installer` автоматически исключит его из `entitlements`, а приложение переключится на передачу конфигурации и списков `.trs` через `NETunnelProviderProtocol.providerConfiguration` и `sendProviderMessage`.
 
 
-iOS ограничивает размер сохраняемого VPN-профиля. Если профиль со списками `.trs` превышает 512 КиБ и iOS отклоняет сохранение, используйте сборку с App Groups. [Пример ошибки](https://github.com/Dushnilin/tachyon-proxy/issues/2).
+iOS ограничивает размер сохраняемого VPN-профиля (`NETunnelProviderProtocol.providerConfiguration`) 512 КиБ. При отсутствии App Groups крупные списки `.trs` автоматически передаются расширению чанками через `sendProviderMessage` и кэшируются локально внутри расширения, не переполняя системный профиль. Если сама JSON-конфигурация превышает 512 КиБ, приложение покажет точную подсказку по её уменьшению.
 
-При сборке со своей командой Apple Developer добавьте один и тот же App Group в права Runner и PacketTunnelExtension и пересоздайте профили подготовки для обоих компонентов. Если идентификатор группы отличается от `group.app.tachyon.proxy`, добавьте строковый ключ `TachyonAppGroupIdentifier` с этим идентификатором в оба `Info.plist` перед сборкой и подписью. Приложение передаст расширению пути к спискам в общем контейнере.
+При сборке со своей командой Apple Developer рекомендуется добавить один и тот же App Group в права Runner и PacketTunnelExtension и пересоздать профили подготовки для обоих компонентов. Если идентификатор группы отличается от `group.app.tachyon.proxy`, добавьте строковый ключ `TachyonAppGroupIdentifier` с этим идентификатором в оба `Info.plist` перед сборкой и подписью. Приложение передаст расширению пути к спискам в общем контейнере без копирования по IPC.
 
 ---
 

@@ -4,7 +4,9 @@ import Network
 import NetworkExtension
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    static let appGroupId = "group.app.tachyon.proxy"
+    static let appGroupId =
+        (Bundle.main.object(forInfoDictionaryKey: "TachyonAppGroupIdentifier") as? String)
+        ?? "group.app.tachyon.proxy"
 
     private let engineQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.engine", qos: .userInitiated)
     private let netMonitorQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.netmonitor")

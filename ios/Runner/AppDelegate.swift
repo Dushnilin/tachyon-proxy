@@ -11,7 +11,9 @@ import UniformTypeIdentifiers
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, FlutterStreamHandler {
-    static let appGroupId = "group.app.tachyon.proxy"
+    private static let customAppGroupId =
+        Bundle.main.object(forInfoDictionaryKey: "TachyonAppGroupIdentifier") as? String
+    static let appGroupId = customAppGroupId ?? "group.app.tachyon.proxy"
     static weak var shared: AppDelegate?
 
     private var methodChannel: FlutterMethodChannel?
@@ -39,6 +41,10 @@ import UniformTypeIdentifiers
             try? FileManager.default.createDirectory(at: groupURL, withIntermediateDirectories: true)
             return groupURL
         }
+        return appSupportDirectory
+    }
+
+    private var appSupportDirectory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("tachyon", isDirectory: true)
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
@@ -147,7 +153,8 @@ import UniformTypeIdentifiers
         case "check":
             let config = (args?["config"] as? String) ?? ""
             DispatchQueue.global(qos: .userInitiated).async {
-                let rc = config.withCString { cstr in
+                let resolvedConfig = self.resolveCachedRuleSetPaths(in: config)
+                let rc = resolvedConfig.withCString { cstr in
                     tachyon_core_check(cstr)
                 }
                 if rc == 0 {
@@ -322,7 +329,9 @@ import UniformTypeIdentifiers
             clearTunnelLogs(result: result)
 
         case "filesDir":
-            result(workingDirectory.path)
+            // Retain the settings and rule cache when a sideload gains a custom shared container.
+            let directory = Self.customAppGroupId == nil ? workingDirectory : appSupportDirectory
+            result(directory.path)
 
         case "deviceAbi":
             result("ios-arm64")
@@ -490,7 +499,8 @@ import UniformTypeIdentifiers
             guard let self = self else { return }
 
             // Проверяем конфигурацию ядром до запуска NetworkExtension
-            let checkRc = config.withCString { cstr in
+            let resolvedConfig = self.resolveCachedRuleSetPaths(in: config)
+            let checkRc = resolvedConfig.withCString { cstr in
                 tachyon_core_check(cstr)
             }
             if checkRc != 0 {
@@ -503,20 +513,28 @@ import UniformTypeIdentifiers
 
             let hasAppGroup = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId) != nil
             let workDir = self.workingDirectory
-            let activeConfigURL = workDir.appendingPathComponent("active_config.json")
-            try? config.write(to: activeConfigURL, atomically: true, encoding: .utf8)
-
+            let tunnelConfig: String
             let trsFiles: [String: Data]
             if hasAppGroup {
-                self.ensureReferencedTrsFilesInListsDir(from: config, workDir: workDir)
+                do {
+                    tunnelConfig = try self.copyRuleSetsToSharedDirectory(in: resolvedConfig, workDir: workDir)
+                } catch {
+                    DispatchQueue.main.async {
+                        result("Не удалось подготовить списки правил iOS: \(error.localizedDescription)")
+                    }
+                    return
+                }
                 trsFiles = [:]
             } else {
-                trsFiles = self.collectReferencedTrsFiles(from: config)
+                tunnelConfig = resolvedConfig
+                trsFiles = self.collectReferencedTrsFiles(from: resolvedConfig)
             }
+            let activeConfigURL = workDir.appendingPathComponent("active_config.json")
+            try? tunnelConfig.write(to: activeConfigURL, atomically: true, encoding: .utf8)
 
             DispatchQueue.main.async {
                 self.applyAndStartVpnManager(
-                    config: config,
+                    config: tunnelConfig,
                     serverName: serverName,
                     mtu: mtu,
                     proxyOnly: proxyOnly,
@@ -780,39 +798,53 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func ensureReferencedTrsFilesInListsDir(from configJson: String, workDir: URL) {
-        guard let data = configJson.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let route = root["route"] as? [String: Any],
-              let ruleSets = route["rule_set"] as? [[String: Any]] else {
-            return
+    private func resolveCachedRuleSetPaths(in configJson: String) -> String {
+        let listsDir = appSupportDirectory.appendingPathComponent("lists", isDirectory: true)
+        return rewriteLocalRuleSetPaths(in: configJson) { source in
+            // Saved paths may refer to a previous iOS application container.
+            guard source.deletingLastPathComponent().path.hasSuffix("/Library/Application Support/tachyon/lists") else {
+                return source
+            }
+            let current = listsDir.appendingPathComponent(source.lastPathComponent)
+            return FileManager.default.isReadableFile(atPath: current.path) ? current : source
         }
+    }
+
+    private func copyRuleSetsToSharedDirectory(in configJson: String, workDir: URL) throws -> String {
         let listsDir = workDir.appendingPathComponent("lists", isDirectory: true)
-        try? FileManager.default.createDirectory(at: listsDir, withIntermediateDirectories: true)
         let fm = FileManager.default
-        for rs in ruleSets where (rs["type"] as? String) == "local" {
-            guard let path = rs["path"] as? String, !path.isEmpty else { continue }
-            let srcURL = URL(fileURLWithPath: path)
-            let dstURL = listsDir.appendingPathComponent(srcURL.lastPathComponent)
-            if srcURL.standardizedFileURL == dstURL.standardizedFileURL {
-                continue
+        try fm.createDirectory(at: listsDir, withIntermediateDirectories: true)
+        return try rewriteLocalRuleSetPaths(in: configJson) { source in
+            let destination = listsDir.appendingPathComponent(source.lastPathComponent)
+            if source.standardizedFileURL != destination.standardizedFileURL,
+               !fm.contentsEqual(atPath: source.path, andPath: destination.path) {
+                try Data(contentsOf: source).write(to: destination, options: .atomic)
             }
-            if fm.fileExists(atPath: path) {
-                if fm.fileExists(atPath: dstURL.path) {
-                    let srcAttrs = try? fm.attributesOfItem(atPath: path)
-                    let dstAttrs = try? fm.attributesOfItem(atPath: dstURL.path)
-                    let srcSize = srcAttrs?[.size] as? NSNumber
-                    let dstSize = dstAttrs?[.size] as? NSNumber
-                    let srcDate = srcAttrs?[.modificationDate] as? Date
-                    let dstDate = dstAttrs?[.modificationDate] as? Date
-                    if srcSize == dstSize, srcDate == dstDate {
-                        continue
-                    }
-                    try? fm.removeItem(at: dstURL)
-                }
-                try? fm.copyItem(at: srcURL, to: dstURL)
+            return destination
+        }
+    }
+
+    private func rewriteLocalRuleSetPaths(
+        in configJson: String,
+        transform: (URL) throws -> URL
+    ) rethrows -> String {
+        guard let data = configJson.data(using: .utf8),
+              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var route = root["route"] as? [String: Any],
+              var ruleSets = route["rule_set"] as? [[String: Any]] else {
+            return configJson
+        }
+        for index in ruleSets.indices where (ruleSets[index]["type"] as? String) == "local" {
+            guard let path = ruleSets[index]["path"] as? String, !path.isEmpty else { continue }
+            let source = URL(fileURLWithPath: path)
+            let destination = try transform(source)
+            if source != destination {
+                ruleSets[index]["path"] = destination.path
             }
         }
+        route["rule_set"] = ruleSets
+        root["route"] = route
+        return Self.encodeJsonString(root) ?? configJson
     }
 
     private func collectReferencedTrsFiles(from configJson: String) -> [String: Data] {

@@ -163,7 +163,7 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.2.4';
+  static const String appVersion = '0.2.5';
 
   /// Возвращает `true`, если строка является поддерживаемой зашифрованной ссылкой подписки.
   static bool isEncryptedSubscriptionLink(String raw) {

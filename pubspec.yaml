@@ -33,6 +33,7 @@ dependencies:
 
   # SHA-256 для проверки целостности скачанных списков.
   crypto: ^3.0.6
+  dartssh2: ^4.4.1
 
 dev_dependencies:
   flutter_test:
@@ -55,6 +56,8 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  assets:
+    - assets/vps/deploy.sh
 
   # To add assets to your application, add an assets section, like this:
   # assets:

@@ -4,7 +4,9 @@ import Network
 import NetworkExtension
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    static let appGroupId = "group.app.tachyon.proxy"
+    static let appGroupId =
+        (Bundle.main.object(forInfoDictionaryKey: "TachyonAppGroupIdentifier") as? String)
+        ?? "group.app.tachyon.proxy"
 
     private let engineQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.engine", qos: .userInitiated)
     private let netMonitorQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.netmonitor")
@@ -36,6 +38,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        setenv("TACHYON_WORKERS", "2", 0)
+        setenv("TOKIO_WORKER_THREADS", "2", 0)
         let protoConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let rawConfig = (options?["config"] as? String)
             ?? (protoConfig?["config"] as? String)

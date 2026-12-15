@@ -24,6 +24,11 @@ com.apple.developer.networking.networkextension = ["packet-tunnel-provider"]
    - **TrollStore** (только для совместимых версий iOS 14.0–16.6.1 и 17.0, где работают встроенные ad-hoc права).
 3. Право `com.apple.security.application-groups` (`group.app.tachyon.proxy`) **не обязательно**. Если его нет в вашем `.mobileprovision`, `tachyon-ios-installer` автоматически исключит его из `entitlements`, а приложение переключится на передачу конфигурации и списков `.trs` через `NETunnelProviderProtocol.providerConfiguration` и `sendProviderMessage`.
 
+
+iOS ограничивает размер сохраняемого VPN-профиля. Если профиль со списками `.trs` превышает 512 КиБ и iOS отклоняет сохранение, используйте сборку с App Groups. [Пример ошибки](https://github.com/Dushnilin/tachyon-proxy/issues/2).
+
+При сборке со своей командой Apple Developer добавьте один и тот же App Group в права Runner и PacketTunnelExtension и пересоздайте профили подготовки для обоих компонентов. Если идентификатор группы отличается от `group.app.tachyon.proxy`, добавьте строковый ключ `TachyonAppGroupIdentifier` с этим идентификатором в оба `Info.plist` перед сборкой и подписью. Приложение передаст расширению пути к спискам в общем контейнере.
+
 ---
 
 ## 2. Установка через `tachyon-ios-installer` (рекомендуемый способ)

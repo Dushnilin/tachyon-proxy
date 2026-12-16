@@ -4,8 +4,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../app/widgets/qr_code_view.dart';
 import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
+import 'vps_inventory.dart';
 import 'vps_ssh.dart';
 
 class VpsScreen extends StatefulWidget {
@@ -28,8 +30,36 @@ class _VpsScreenState extends State<VpsScreen> {
   String _message = '';
   VpsStatus? _status;
   VpsResult? _subscriptions;
+  VpsAdminInfo? _admin;
+  List<VpsHost> _servers = [];
 
   static String _tr(String ru, String en) => AppLocale.tr(ru, en);
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadServers());
+  }
+
+  Future<void> _loadServers() async {
+    final directory = widget.controller.filesDirPath;
+    if (directory.isEmpty) return;
+    try {
+      final servers = await VpsInventory(directory).read();
+      if (mounted && !_busy) setState(() => _servers = servers);
+    } on VpsFailure catch (failure) {
+      if (mounted && !_busy) {
+        setState(() => _message = _failureMessage(failure.code));
+      }
+    }
+  }
+
+  void _selectServer(VpsHost host) {
+    _address.text = host.address;
+    _login.text = host.login;
+    _port.text = '${host.port}';
+    _editHost('');
+  }
 
   @override
   void dispose() {
@@ -66,9 +96,74 @@ class _VpsScreenState extends State<VpsScreen> {
         false;
   }
 
-  Future<void> _run(VpsAction action, {bool replaceChangedKey = false}) async {
+  Future<void> _run(VpsAction action, {bool replaceChangedKey = false}) =>
+      _withHost((host, client) async {
+        final asset = await rootBundle.load('assets/vps/deploy.sh');
+        final result = await client.run(
+          host: host,
+          password: _password.text,
+          action: action,
+          replaceChangedKey: replaceChangedKey,
+          installer: asset.buffer.asUint8List(
+            asset.offsetInBytes,
+            asset.lengthInBytes,
+          ),
+          confirmHostKey: (fingerprint) => _verifyHost(host, fingerprint),
+          onStep: _onStep,
+        );
+        if (!mounted) return;
+        if (result.status != VpsStatus.subscriptions) _status = result.status;
+        if (result.primary case final String primary) {
+          _subscriptions = result;
+          await widget.controller.importVpsSubscription(
+            primary,
+            binding: result.binding(VpsSubscriptionRole.primary),
+            previousUrl: result.previous,
+            existingOnly: true,
+          );
+        }
+        if (result.backup case final String backup) {
+          await widget.controller.importVpsSubscription(
+            backup,
+            binding: result.binding(VpsSubscriptionRole.backup),
+            existingOnly: true,
+          );
+        }
+        if (result.previous != null) {
+          _message = _tr('Выпущена новая ссылка.', 'A new link was issued.');
+        }
+        if (_status == VpsStatus.healthy || _status == VpsStatus.unhealthy) {
+          _servers = await VpsInventory(
+            widget.controller.filesDirPath,
+          ).remember(host);
+        }
+      });
+
+  Future<bool> _verifyHost(VpsHost host, String fingerprint) => _confirm(
+    title: _tr('Проверьте ключ сервера', 'Verify the server key'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          _tr(
+            'Сверьте отпечаток с панелью VPS или консолью провайдера.',
+            'Compare this fingerprint with the VPS panel or provider console.',
+          ),
+        ),
+        const SizedBox(height: 12),
+        SelectableText('${host.endpoint}\n$fingerprint'),
+      ],
+    ),
+    accept: _tr('Отпечаток совпадает', 'Fingerprint matches'),
+  );
+
+  void _onStep(String step) {
+    if (mounted) setState(() => _step = step);
+  }
+
+  Future<void> _withHost(Future<void> Function(VpsHost, VpsSsh) task) async {
     if (_busy) return;
-    final controller = widget.controller;
     setState(() {
       _busy = true;
       _keyChanged = false;
@@ -78,59 +173,7 @@ class _VpsScreenState extends State<VpsScreen> {
     try {
       final host = VpsHost(_address.text, _login.text, _port.text);
       if (!host.isPublicAddress) throw const VpsFailure('address');
-      final asset = await rootBundle.load('assets/vps/deploy.sh');
-      final result = await VpsSsh(VpsHostKeys(controller.filesDirPath)).run(
-        host: host,
-        password: _password.text,
-        action: action,
-        replaceChangedKey: replaceChangedKey,
-        installer: asset.buffer.asUint8List(
-          asset.offsetInBytes,
-          asset.lengthInBytes,
-        ),
-        confirmHostKey: (fingerprint) => _confirm(
-          title: _tr('Проверьте ключ сервера', 'Verify the server key'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                _tr(
-                  'Сверьте отпечаток с панелью VPS или консолью провайдера.',
-                  'Compare this fingerprint with the VPS panel or provider console.',
-                ),
-              ),
-              const SizedBox(height: 12),
-              SelectableText('${host.endpoint}\n$fingerprint'),
-            ],
-          ),
-          accept: _tr('Отпечаток совпадает', 'Fingerprint matches'),
-        ),
-        onStep: (step) {
-          if (mounted) setState(() => _step = step);
-        },
-      );
-      if (!mounted) return;
-      if (result.status != VpsStatus.subscriptions) _status = result.status;
-      if (result.primary case final String primary) {
-        _subscriptions = result;
-        await controller.importVpsSubscription(
-          primary,
-          binding: result.binding(VpsSubscriptionRole.primary),
-          previousUrl: result.previous,
-          existingOnly: true,
-        );
-      }
-      if (result.backup case final String backup) {
-        await controller.importVpsSubscription(
-          backup,
-          binding: result.binding(VpsSubscriptionRole.backup),
-          existingOnly: true,
-        );
-      }
-      if (result.previous != null) {
-        _message = _tr('Выпущена новая ссылка.', 'A new link was issued.');
-      }
+      await task(host, VpsSsh(VpsHostKeys(widget.controller.filesDirPath)));
     } on VpsFailure catch (failure) {
       _keyChanged = failure.code == 'keyChanged';
       _message = _failureMessage(failure.code);
@@ -153,6 +196,205 @@ class _VpsScreenState extends State<VpsScreen> {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  Future<void> _manage(
+    VpsAdminAction action, [
+    String argument = 'none',
+  ]) async {
+    VpsAdminInfo? result;
+    await _withHost((host, client) async {
+      final installer = await rootBundle.loadString('assets/vps/deploy.sh');
+      final adminScript = await rootBundle.loadString('assets/vps/admin.sh');
+      Future<VpsAdminInfo> request(VpsAdminAction operation, String value) =>
+          client.administer(
+            host: host,
+            password: _password.text,
+            action: operation,
+            argument: value,
+            installer: installer,
+            adminScript: adminScript,
+            confirmHostKey: (fingerprint) => _verifyHost(host, fingerprint),
+            onStep: _onStep,
+          );
+      if (action != VpsAdminAction.issue) _admin = null;
+      result = await request(action, argument);
+      if (action == VpsAdminAction.list) {
+        _admin = result;
+      } else if (action != VpsAdminAction.issue) {
+        _admin = await request(VpsAdminAction.list, 'none');
+        _message = result!.current
+            ? _tr(
+                'На сервере уже актуальное ядро.',
+                'The server core is already current.',
+              )
+            : _tr('Изменения применены.', 'Changes applied.');
+      }
+    });
+    final url = result?.guestUrl;
+    if (url == null || !mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(argument),
+        content: SingleChildScrollView(child: QrCodeView(data: url, size: 210)),
+        actions: [
+          TextButton(
+            onPressed: () => Clipboard.setData(ClipboardData(text: url)),
+            child: Text(_tr('Скопировать ссылку', 'Copy subscription')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(_tr('Готово', 'Done')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _guestInput(VpsAdminAction action) async {
+    final restore = action == VpsAdminAction.restore;
+    var value = '';
+    final accepted = await _confirm(
+      title: restore
+          ? _tr('Перенести список гостей', 'Move guest roster')
+          : _tr('Выдать доступ гостю', 'Create guest access'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            restore
+                ? _tr(
+                    'Вставьте имена через запятую. Сервер выпустит новые ключи. Соединения прервутся на время перезапуска.',
+                    'Paste comma-separated names. The server will issue new keys. Connections will drop during the restart.',
+                  )
+                : _tr(
+                    'Имя до 31 знака. Используйте латиницу, цифры, дефис или подчёркивание. Соединения прервутся на время перезапуска.',
+                    'Use up to 31 ASCII letters, digits, hyphens or underscores. Connections will drop during the restart.',
+                  ),
+          ),
+          Text(
+            _tr(
+              'Для счётчиков гостей Tachyon настроит защищённый локальный Clash API, если на сервере ещё нет контроллера. Адрес 127.0.0.1:29090.',
+              'For guest counters, Tachyon will configure a protected local Clash API at 127.0.0.1:29090 if the server does not already have a controller.',
+            ),
+          ),
+          TextField(
+            autocorrect: false,
+            enableSuggestions: false,
+            onChanged: (text) => value = text,
+          ),
+        ],
+      ),
+      accept: restore
+          ? _tr('Выпустить новые ключи', 'Issue new keys')
+          : _tr('Выдать доступ', 'Create access'),
+    );
+    if (!accepted || !mounted) return;
+    final input = restore
+        ? value.split(',').map((name) => name.trim()).join(',')
+        : value.trim();
+    await _manage(action, input);
+  }
+
+  Future<void> _confirmAdmin(
+    VpsAdminAction action, [
+    String argument = 'none',
+  ]) async {
+    final revoke = action == VpsAdminAction.revoke;
+    if (await _confirm(
+      title: revoke
+          ? _tr('Отозвать доступ $argument?', 'Revoke access for $argument?')
+          : _tr('Обновить серверное ядро?', 'Update the server core?'),
+      content: Text(
+        revoke
+            ? _tr(
+                'Ссылка и ключи этого гостя перестанут работать. Соединения прервутся на время перезапуска.',
+                'This guest’s link and keys will stop working. Connections will drop during the restart.',
+              )
+            : _tr(
+                'Будет установлена версия из комплекта приложения. Соединения прервутся на время перезапуска.',
+                'The version bundled with this app will be installed. Connections will drop during the restart.',
+              ),
+      ),
+      accept: revoke
+          ? _tr('Отозвать доступ', 'Revoke access')
+          : _tr('Обновить ядро', 'Update core'),
+    )) {
+      await _manage(action, argument);
+    }
+  }
+
+  String _traffic(VpsBytes traffic) {
+    final rx = traffic.received >> 20;
+    final tx = traffic.sent >> 20;
+    return '↓ $rx MiB · ↑ $tx MiB';
+  }
+
+  List<Widget> _adminControls(VpsAdminInfo info) => [
+    const Divider(),
+    Text(_tr('Серверное ядро ${info.core}', 'Server core ${info.core}')),
+    if (info.interfaceBytes case final VpsBytes traffic)
+      Text(
+        _tr(
+          'Интерфейс VPS · ${_traffic(traffic)}',
+          'VPS interface · ${_traffic(traffic)}',
+        ),
+      ),
+    if (info.guests.isEmpty) Text(_tr('Гостей пока нет', 'No guests yet')),
+    for (final guest in info.guests)
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(guest),
+        subtitle: Text(
+          info.usage[guest] == null
+              ? _tr('Трафик гостя недоступен', 'Guest traffic unavailable')
+              : _tr(
+                  '${_traffic(info.usage[guest]!)} · с запуска ядра',
+                  '${_traffic(info.usage[guest]!)} · since core start',
+                ),
+        ),
+        trailing: Wrap(
+          children: [
+            IconButton(
+              tooltip: _tr('Показать QR', 'Show QR'),
+              onPressed: _busy
+                  ? null
+                  : () => _manage(VpsAdminAction.issue, guest),
+              icon: const Icon(Icons.qr_code),
+            ),
+            IconButton(
+              tooltip: _tr('Отозвать доступ', 'Revoke access'),
+              onPressed: _busy
+                  ? null
+                  : () => _confirmAdmin(VpsAdminAction.revoke, guest),
+              icon: const Icon(Icons.person_remove_outlined),
+            ),
+          ],
+        ),
+      ),
+    if (info.guests.length < 32)
+      OutlinedButton(
+        onPressed: _busy ? null : () => _guestInput(VpsAdminAction.add),
+        child: Text(_tr('Выдать доступ гостю', 'Create guest access')),
+      ),
+    OutlinedButton(
+      onPressed: _busy ? null : () => _confirmAdmin(VpsAdminAction.update),
+      child: Text(_tr('Обновить серверное ядро', 'Update server core')),
+    ),
+    TextButton(
+      onPressed: _busy
+          ? null
+          : info.guests.isEmpty
+          ? () => _guestInput(VpsAdminAction.restore)
+          : () => Clipboard.setData(ClipboardData(text: info.guests.join(','))),
+      child: Text(
+        info.guests.isEmpty
+            ? _tr('Перенести список гостей', 'Move guest roster')
+            : _tr('Скопировать имена гостей', 'Copy guest names'),
+      ),
+    ),
+  ];
 
   Future<void> _install() async {
     if (await _confirm(
@@ -217,6 +459,10 @@ class _VpsScreenState extends State<VpsScreen> {
   }
 
   String _failureMessage(String code) => switch (code) {
+    'guestNames' => _tr(
+      'Проверьте имена гостей. Допустимо до 32 уникальных имён.',
+      'Check the guest names. Use up to 32 unique names.',
+    ),
     'address' => _tr('Введите IPv4-адрес VPS.', 'Enter the VPS IPv4 address.'),
     'login' => _tr('Проверьте SSH-логин.', 'Check the SSH username.'),
     'port' => _tr(
@@ -225,8 +471,8 @@ class _VpsScreenState extends State<VpsScreen> {
     ),
     'password' => _tr('Введите SSH-пароль.', 'Enter the SSH password.'),
     'storage' => _tr(
-      'Не удалось сохранить доверенный ключ VPS.',
-      'Could not access trusted VPS keys.',
+      'Не удалось прочитать или сохранить данные VPS.',
+      'Could not read or save VPS settings.',
     ),
     'keyChanged' => _tr(
       'Ключ VPS изменился. Проверьте новый отпечаток в консоли провайдера.',
@@ -292,6 +538,7 @@ class _VpsScreenState extends State<VpsScreen> {
       _keyChanged = false;
       _status = null;
       _subscriptions = null;
+      _admin = null;
       _message = '';
     });
   }
@@ -338,6 +585,24 @@ class _VpsScreenState extends State<VpsScreen> {
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              if (_servers.isNotEmpty)
+                PopupMenuButton<VpsHost>(
+                  enabled: !_busy,
+                  onSelected: _selectServer,
+                  itemBuilder: (_) => [
+                    for (final host in _servers)
+                      PopupMenuItem(
+                        value: host,
+                        child: Text('${host.login}@${host.endpoint}'),
+                      ),
+                  ],
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.dns_outlined),
+                    title: Text(_tr('Сохранённые VPS', 'Saved servers')),
+                    trailing: const Icon(Icons.arrow_drop_down),
+                  ),
+                ),
               TextField(
                 controller: _address,
                 enabled: !_busy,
@@ -415,6 +680,10 @@ class _VpsScreenState extends State<VpsScreen> {
                   child: Text(_tr('Получить подписки', 'Get subscriptions')),
                 ),
                 OutlinedButton(
+                  onPressed: _busy ? null : () => _manage(VpsAdminAction.list),
+                  child: Text(_tr('Управление VPS', 'Manage VPS')),
+                ),
+                OutlinedButton(
                   onPressed: _busy ? null : () => _run(VpsAction.restart),
                   child: Text(_tr('Перезапустить Tachyon', 'Restart Tachyon')),
                 ),
@@ -438,6 +707,7 @@ class _VpsScreenState extends State<VpsScreen> {
                     _tr('Заменить основную ссылку', 'Replace primary link'),
                   ),
                 ),
+              if (_admin case final VpsAdminInfo info) ..._adminControls(info),
             ],
           ),
         ),

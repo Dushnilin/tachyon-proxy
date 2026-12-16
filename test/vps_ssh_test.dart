@@ -9,6 +9,7 @@ import 'package:tachyon_proxy/core/services/core_bridge.dart';
 import 'package:tachyon_proxy/core/services/lists_repository.dart';
 import 'package:tachyon_proxy/core/services/settings_store.dart';
 import 'package:tachyon_proxy/features/profiles/profiles_tab.dart';
+import 'package:tachyon_proxy/features/vps/vps_inventory.dart';
 import 'package:tachyon_proxy/features/vps/vps_ssh.dart';
 
 class _VpsTestController extends AppController {
@@ -24,6 +25,119 @@ class _VpsTestController extends AppController {
 }
 
 void main() {
+  test(
+    'admin operations use the bundled installer guard and validated names',
+    () {
+      final installer = File('assets/vps/deploy.sh').readAsStringSync();
+      final admin = File('assets/vps/admin.sh').readAsStringSync();
+      final script = VpsAdminAction.restore.script(
+        installer,
+        admin,
+        'Alice,Bob-2',
+      );
+      const guard = r'    if [[ -n $app_action ]]; then recover_rotation; fi';
+      expect(
+        script,
+        contains('$guard\n$admin\nadmin restore Alice,Bob-2\nexit 0'),
+      );
+      for (final bad in [
+        'Alice,Alice',
+        'Alice;id',
+        ',Alice',
+        'Alice, Bob',
+        'x' * 32,
+        'Alice\n',
+      ]) {
+        expect(
+          () => VpsAdminAction.restore.script(installer, admin, bad),
+          throwsA(isA<VpsFailure>()),
+        );
+      }
+      expect(
+        () => VpsAdminAction.update.script(installer, admin, 'v1'),
+        throwsA(isA<VpsFailure>()),
+      );
+    },
+  );
+
+  test(
+    'admin replies require a roster, validate URLs and distinguish missing usage from zero',
+    () {
+      final list = VpsAdminInfo.parse(VpsAdminAction.list, '8.8.4.4', [
+        'VPS_NAMES Alice,Bob',
+        'VPS_CORE 0.7.6',
+        'VPS_BYTES 18446744073709551615 22',
+        'VPS_USAGE Alice 0 42',
+        'VPS_USAGE Unknown 7 8',
+      ]);
+      expect(list.guests, ['Alice', 'Bob']);
+      expect(list.usage['Alice']?.received, BigInt.zero);
+      expect(list.usage['Alice']?.sent, BigInt.from(42));
+      expect(list.usage['Bob'], isNull);
+      expect(list.usage['Unknown'], isNull);
+      expect(
+        list.interfaceBytes?.received,
+        BigInt.parse('18446744073709551615'),
+      );
+      expect(
+        () => VpsAdminInfo.parse(VpsAdminAction.list, '8.8.4.4', [
+          'VPS_CORE 0.7.6',
+        ]),
+        throwsA(isA<VpsFailure>()),
+      );
+      final token = 'a' * 48;
+      expect(
+        VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
+          'VPS_GUEST https://8.8.4.4/sub/$token',
+        ]).guestUrl,
+        'https://8.8.4.4/sub/$token',
+      );
+      expect(
+        () => VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
+          'VPS_GUEST https://1.1.1.1/sub/$token',
+        ]),
+        throwsA(isA<VpsFailure>()),
+      );
+      expect(
+        VpsAdminInfo.parse(VpsAdminAction.update, '8.8.4.4', [
+          'VPS_DONE current',
+        ]).current,
+        isTrue,
+      );
+      expect(
+        () => VpsAdminInfo.parse(VpsAdminAction.revoke, '8.8.4.4', [
+          'VPS_DONE current',
+        ]),
+        throwsA(isA<VpsFailure>()),
+      );
+    },
+  );
+
+  test(
+    'server inventory stores SSH connection fields only and deduplicates entries',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'tachyon-vps-servers-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final inventory = VpsInventory(directory.path);
+      final first = VpsHost('8.8.4.4', 'root', '22');
+      await inventory.remember(first);
+      await inventory.remember(VpsHost('1.1.1.1', 'user', '2222'));
+      await inventory.remember(first);
+      final restored = await VpsInventory(directory.path).read();
+      expect(restored.map((host) => host.endpoint), [
+        '8.8.4.4:22',
+        '1.1.1.1:2222',
+      ]);
+      final file = File('${directory.path}/vps-servers.json');
+      expect(
+        await file.readAsString(),
+        '[{"address":"8.8.4.4","login":"root","port":22},{"address":"1.1.1.1","login":"user","port":2222}]',
+      );
+    },
+  );
+
   testWidgets('Profiles opens VPS setup and validates the address before SSH', (
     tester,
   ) async {

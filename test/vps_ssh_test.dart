@@ -25,6 +25,26 @@ class _VpsTestController extends AppController {
 }
 
 void main() {
+  test('uses recognized server reasons only for preflight failures', () {
+    expect(
+      VpsFailure.fromReply('preflight', 'existing_tachyon').code,
+      'existing_tachyon',
+    );
+    expect(
+      VpsFailure.fromReply('preflight', 'tcp_ports_busy').code,
+      'tcp_ports_busy',
+    );
+    expect(
+      VpsFailure.fromReply('preflight', 'unexpected detail').code,
+      'preflight',
+    );
+    expect(VpsFailure.fromReply('preflight', null).code, 'preflight');
+    expect(
+      VpsFailure.fromReply('services', 'existing_tachyon').code,
+      'services',
+    );
+  });
+
   test(
     'admin operations use the bundled installer guard and validated names',
     () {

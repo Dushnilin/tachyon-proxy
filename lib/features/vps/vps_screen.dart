@@ -98,6 +98,11 @@ class _VpsScreenState extends State<VpsScreen> {
 
   Future<void> _run(VpsAction action, {bool replaceChangedKey = false}) =>
       _withHost((host, client) async {
+        if (action == VpsAction.status) {
+          _status = null;
+          _subscriptions = null;
+          _admin = null;
+        }
         final asset = await rootBundle.load('assets/vps/deploy.sh');
         final result = await client.run(
           host: host,
@@ -485,6 +490,54 @@ class _VpsScreenState extends State<VpsScreen> {
     'privileges' => _tr(
       'Нужны root или sudo без запроса пароля.',
       'Use root or an account with noninteractive sudo.',
+    ),
+    'existing_tachyon' => _tr(
+      'На VPS уже есть Tachyon. Мастер пока не поддерживает подключение этой установки к управлению.',
+      'Tachyon is already installed. This wizard cannot yet take over this installation.',
+    ),
+    'existing_config' => _tr(
+      'На VPS найдены файлы или службы, которые конфликтуют с установкой Tachyon.',
+      'Existing server files or services conflict with Tachyon setup.',
+    ),
+    'unsupported_platform' => _tr(
+      'Для установки требуется Linux x86‑64 с systemd.',
+      'Setup requires x86‑64 Linux with systemd.',
+    ),
+    'unsupported_os' => _tr(
+      'Поддерживаются Ubuntu 24.04 и 26.04, Debian 12 и 13.',
+      'Supported versions are Ubuntu 24.04 and 26.04, and Debian 12 and 13.',
+    ),
+    'missing_tools' => _tr(
+      'На VPS отсутствуют системные утилиты, необходимые для проверки.',
+      'The VPS is missing system tools required for verification.',
+    ),
+    'ip_not_assigned' => _tr(
+      'Введённый IPv4 не назначен сетевому интерфейсу VPS.',
+      'The entered IPv4 address is not assigned to a VPS network interface.',
+    ),
+    'mismatched_ip' => _tr(
+      'Установка Tachyon на VPS привязана к другому IPv4.',
+      'The Tachyon installation is bound to another IPv4 address.',
+    ),
+    'busy' => _tr(
+      'На VPS выполняется другая операция Tachyon. Повторите проверку позже.',
+      'Another Tachyon operation is in progress. Try again later.',
+    ),
+    'unmanaged' => _tr(
+      'Управляемая установка Tachyon на VPS не найдена.',
+      'No managed Tachyon installation was found on the VPS.',
+    ),
+    'tcp_ports_busy' => _tr(
+      'На VPS занят один из нужных TCP-портов (443, 8448, 8459, 27710, 19443).',
+      'A required TCP port is busy (443, 8448, 8459, 27710 or 19443).',
+    ),
+    'udp_ports_busy' => _tr(
+      'На VPS занят UDP-порт 443 или 27710.',
+      'UDP port 443 or 27710 is busy on the VPS.',
+    ),
+    'http_port_busy' => _tr(
+      'TCP-порт 80 на VPS занят службой, отличной от Nginx.',
+      'TCP port 80 is used by a service other than Nginx.',
     ),
     'preflight' => _tr(
       'Проверка VPS не прошла. Проверьте дистрибутив, назначенный IPv4, свободные порты и наличие другой установки.',

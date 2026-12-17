@@ -14,6 +14,7 @@ site=/etc/nginx/sites-available/tachyon-node
 link=/etc/nginx/sites-enabled/tachyon-node
 unit=tachyon-node.service
 renew=tachyon-node-renew
+lock=/run/lock/tachyon-node-deploy.lock
 handshake=www.cloudflare.com
 phase=preflight
 stage=
@@ -23,6 +24,12 @@ app_action=
 die() {
     printf 'Ошибка (%s): %s\n' "$phase" "$*" >&2
     exit 1
+}
+preflight_error() {
+    local reason=$1
+    shift
+    if [[ -n $app_action ]]; then printf 'TACHYON_VPS_REASON %s\n' "$reason"; fi
+    die "$@"
 }
 note() { printf '%s\n' "$*" >&2; }
 step() {
@@ -273,29 +280,43 @@ if [[ $mode == render-test ]]; then
     exit 0
 fi
 
-[[ $(id -u) == 0 ]] || die 'Нужен root.'
-[[ $(uname -sm) == 'Linux x86_64' && -d /run/systemd/system ]] || die 'Нужен VPS Linux x86_64 с systemd.'
-[[ -r /etc/os-release ]] || die 'Не удалось определить дистрибутив.'
+[[ $(id -u) == 0 ]] || preflight_error privileges 'Нужен root.'
+[[ $(uname -sm) == 'Linux x86_64' && -d /run/systemd/system ]] \
+    || preflight_error unsupported_platform 'Нужен VPS Linux x86_64 с systemd.'
+[[ -r /etc/os-release ]] || preflight_error unsupported_os 'Не удалось определить дистрибутив.'
 # shellcheck source=/dev/null
 . /etc/os-release
-case "$ID:$VERSION_ID" in
+case "${ID:-}:${VERSION_ID:-}" in
     ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
-    *) die 'Поддерживаются Ubuntu 24.04/26.04 и Debian 12/13 x86_64.' ;;
+    *) preflight_error unsupported_os 'Поддерживаются Ubuntu 24.04/26.04 и Debian 12/13 x86_64.' ;;
 esac
-for binary in ip ss awk grep flock; do command -v "$binary" >/dev/null || die "Не найдена системная утилита: $binary."; done
+for binary in ip ss awk grep flock; do
+    command -v "$binary" >/dev/null || preflight_error missing_tools "Не найдена системная утилита: $binary."
+done
 ip -o -4 addr show scope global | awk '{split($4,a,"/"); print a[1]}' | grep -Fx "$ip" >/dev/null \
-    || die 'Этот IPv4 не назначен интерфейсу сервера. Сначала настрой адрес у провайдера и на VPS.'
-if [[ $mode == deploy || -n $app_action ]]; then
-    exec 9>/run/lock/tachyon-node-deploy.lock
-    flock -n 9 || die 'Установка уже запущена.'
+    || preflight_error ip_not_assigned 'Этот IPv4 не назначен интерфейсу сервера. Сначала настрой адрес у провайдера и на VPS.'
+if [[ $app_action == status ]]; then
+    if [[ -e $lock ]]; then
+        exec 9<"$lock"
+        flock -sn 9 || preflight_error busy 'На VPS выполняется другая операция Tachyon.'
+    fi
+elif [[ $mode == deploy || -n $app_action ]]; then
+    exec 9>>"$lock"
+    flock -n 9 || preflight_error busy 'На VPS выполняется другая операция Tachyon.'
 fi
 if [[ -f $cfg/.deployment-v1 ]]; then
-    [[ $(<"$cfg/.deployment-v1") == "$ip" ]] || die 'Эта установка привязана к другому адресу.'
+    [[ $(<"$cfg/.deployment-v1") == "$ip" ]] \
+        || preflight_error mismatched_ip 'Эта установка привязана к другому адресу.'
+    if [[ $app_action == status ]]; then
+        if [[ ! -e $cfg/.subscription-rotation && ! -d $cfg/.admin-pending ]] && installation_health; then
+            app_result healthy
+        else
+            app_result unhealthy
+        fi
+        exit 0
+    fi
     if [[ -n $app_action ]]; then recover_rotation; fi
     case "$app_action" in
-        status)
-            if installation_health; then app_result healthy; else app_result unhealthy; fi
-            exit 0 ;;
         subscriptions)
             app_links
             app_result subscriptions
@@ -321,18 +342,25 @@ if [[ -f $cfg/.deployment-v1 ]]; then
     if [[ $app_action == install ]]; then app_links; app_result healthy; fi
     exit 0
 fi
+if [[ -f $cfg/core.json && ( -x $core || -f /etc/systemd/system/$unit ) ]]; then
+    preflight_error existing_tachyon 'Найдена установка Tachyon без маркера управления.'
+fi
 case "$app_action" in
-    subscriptions|restart|rotate) die 'Управляемая установка Tachyon не найдена.' ;;
+    subscriptions|restart|rotate)
+        preflight_error unmanaged 'Управляемая установка Tachyon не найдена.' ;;
 esac
 for path in "$cfg" "$web" "$site" "$link" "/etc/systemd/system/$unit" "/etc/systemd/system/$renew.timer" "/etc/systemd/system/$renew.service"; do
-    [[ ! -e $path && ! -L $path ]] || die "Найдена существующая конфигурация ($path). Перезаписывать не буду."
+    if [[ -e $path || -L $path ]]; then
+        preflight_error existing_config "Найдена конфликтующая конфигурация ($path)."
+    fi
 done
-[[ -z $(ss -H -ltn 'sport = :443 or sport = :8448 or sport = :8459 or sport = :27710 or sport = :19443') ]] \
-    || die 'Один из TCP-портов 443, 8448, 8459, 27710, 19443 уже занят.'
-[[ -z $(ss -H -lun 'sport = :443 or sport = :27710') ]] || die 'UDP-порт 443 или 27710 уже занят.'
+tcp_listeners=$(ss -H -ltn 'sport = :443 or sport = :8448 or sport = :8459 or sport = :27710 or sport = :19443')
+[[ -z $tcp_listeners ]] || preflight_error tcp_ports_busy 'Один из TCP-портов 443, 8448, 8459, 27710 или 19443 уже занят.'
+udp_listeners=$(ss -H -lun 'sport = :443 or sport = :27710')
+[[ -z $udp_listeners ]] || preflight_error udp_ports_busy 'UDP-порт 443 или 27710 уже занят.'
 listeners80=$(ss -H -ltnp 'sport = :80')
 if [[ -n $listeners80 ]] && printf '%s\n' "$listeners80" | awk '!/"nginx"/ {found=1} END {exit !found}'; then
-    die 'TCP 80 занят не Nginx. Остановка чужой службы не выполняется.'
+    preflight_error http_port_busy 'TCP 80 занят другой службой.'
 fi
 if [[ $mode == check ]]; then
     note 'Предварительная проверка пройдена. Порты в панели провайдера этим не проверяются.'

@@ -40,6 +40,29 @@ class VpsResult {
 
 class VpsFailure implements Exception {
   const VpsFailure(this.code);
+
+  static const _preflightReasons = {
+    'privileges',
+    'unsupported_platform',
+    'unsupported_os',
+    'missing_tools',
+    'ip_not_assigned',
+    'busy',
+    'mismatched_ip',
+    'existing_tachyon',
+    'unmanaged',
+    'existing_config',
+    'tcp_ports_busy',
+    'udp_ports_busy',
+    'http_port_busy',
+  };
+
+  factory VpsFailure.fromReply(String? phase, String? reason) => VpsFailure(
+    phase == 'preflight' && _preflightReasons.contains(reason)
+        ? reason!
+        : phase ?? 'remote',
+  );
+
   final String code;
 }
 
@@ -278,7 +301,7 @@ $prefix/bin/bash -c '
             : const Duration(minutes: 3),
       );
       if (session.exitCode != 0) {
-        throw VpsFailure(reply['ERROR'] ?? 'remote');
+        throw VpsFailure.fromReply(reply['ERROR'], reply['REASON']);
       }
       return parse(reply, adminLines, presentedFingerprint);
     } on Object {

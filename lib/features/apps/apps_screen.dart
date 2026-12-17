@@ -6,10 +6,12 @@ import 'package:flutter/material.dart';
 import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
+import '../../app/widgets/route_target_picker.dart';
 import '../../core/app_controller.dart';
 import '../../core/models/app_rules.dart';
 import '../../core/models/runtime_config.dart';
 import '../../core/services/core_bridge.dart';
+import '../profiles/profiles_tab.dart' show showCombinedGroupDialog;
 
 /// Экран приложений: раздельное туннелирование по приложениям с иконками и шаблонами.
 class AppsScreen extends StatefulWidget {
@@ -230,7 +232,7 @@ class _AppsScreenState extends State<AppsScreen> {
                     for (final rule in pkgRegexRules)
                       InputChip(
                         label: Text(
-                          '${rule.value} -> ${rule.action}',
+                          '${rule.value} -> ${routeActionShortLabel(controller, rule.action)}',
                           style: const TextStyle(
                             fontSize: 11.5,
                             fontFamily: 'monospace',
@@ -270,6 +272,7 @@ class _AppsScreenState extends State<AppsScreen> {
                           final app = filtered[index];
                           return _AppTile(
                             app: app,
+                            controller: controller,
                             bridge: controller.bridge,
                             selected: selected.contains(app.packageName),
                             route: appRoutes[app.packageName],
@@ -375,6 +378,7 @@ class _AppIconState extends State<_AppIcon> {
 class _AppTile extends StatelessWidget {
   const _AppTile({
     required this.app,
+    required this.controller,
     required this.bridge,
     required this.selected,
     required this.onToggle,
@@ -383,6 +387,7 @@ class _AppTile extends StatelessWidget {
   });
 
   final InstalledApp app;
+  final AppController controller;
   final CoreBridge bridge;
   final bool selected;
   final String? route;
@@ -408,13 +413,23 @@ class _AppTile extends StatelessWidget {
     final tokens = context.tokens;
     final current = route;
 
-    Color routeColor(String r) => switch (r) {
-          'proxy' => tokens.accent,
-          'direct' => tokens.warning,
-          'desync' => const Color(0xFFFF8C00),
-          'block' => tokens.danger,
-          _ => tokens.muted,
-        };
+    Color routeColor(String r) {
+      if (r.startsWith('sub:') || r.startsWith('profile:')) {
+        return tokens.accent;
+      }
+      return switch (r) {
+        'proxy' => tokens.accent,
+        'direct' => tokens.warning,
+        'desync' => const Color(0xFFFF8C00),
+        'block' => tokens.danger,
+        _ => tokens.muted,
+      };
+    }
+
+    final pinnedLabel =
+        current != null ? resolveRouteTargetLabel(controller, current) : null;
+    final hasTargets = controller.settings.visibleSubscriptions.isNotEmpty ||
+        controller.settings.visibleProfiles.isNotEmpty;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: Space.sm),
@@ -483,6 +498,70 @@ class _AppTile extends StatelessWidget {
                   ),
               ],
             ),
+            if (hasTargets || pinnedLabel != null) ...[
+              const SizedBox(height: 6),
+              FocusableTap(
+                borderRadius: BorderRadius.circular(6),
+                focusBorderColor: tokens.accent,
+                onTap: () => showRouteTargetPickerSheet(
+                  context,
+                  controller: controller,
+                  title: app.label,
+                  currentAction: current ?? '',
+                  allowClear: true,
+                  onCreateGroup: () => showCombinedGroupDialog(context, controller),
+                  onSelected: onRoute,
+                ),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: pinnedLabel != null
+                        ? tokens.accent.withValues(alpha: 0.14)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: pinnedLabel != null
+                          ? tokens.accent.withValues(alpha: 0.5)
+                          : tokens.line,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        current != null && current.startsWith('sub:')
+                            ? Icons.workspaces_outline
+                            : Icons.dns_outlined,
+                        size: 14,
+                        color: pinnedLabel != null ? tokens.accent : tokens.faint,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          pinnedLabel != null
+                              ? 'Группа / сервер: $pinnedLabel'
+                              : 'Выбрать группу (URLTest) или сервер...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: pinnedLabel != null
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: pinnedLabel != null ? tokens.accent : tokens.faint,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: pinnedLabel != null ? tokens.accent : tokens.faint,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -575,11 +654,29 @@ Future<void> _showAddPackageRegexDialog(
                 isExpanded: true,
                 initialValue: action,
                 decoration: const InputDecoration(labelText: 'Маршрут'),
-                items: const [
-                  DropdownMenuItem(value: 'proxy', child: Text('Прокси')),
-                  DropdownMenuItem(value: 'direct', child: Text('Напрямую')),
-                  DropdownMenuItem(value: 'desync', child: Text('Desync')),
-                  DropdownMenuItem(value: 'block', child: Text('Блокировать')),
+                items: [
+                  const DropdownMenuItem(value: 'proxy', child: Text('Прокси')),
+                  const DropdownMenuItem(value: 'direct', child: Text('Напрямую')),
+                  const DropdownMenuItem(value: 'desync', child: Text('Desync')),
+                  const DropdownMenuItem(value: 'block', child: Text('Блокировать')),
+                  for (final sub in controller.settings.visibleSubscriptions)
+                    DropdownMenuItem(
+                      value: 'sub:${sub.id}',
+                      child: Text(
+                        '${sub.isCombinedGroup ? 'Группа' : 'Подписка'} (URLTest): '
+                        '${sub.name.isNotEmpty ? sub.name : sub.url} '
+                        '(${controller.effectiveProfilesForSubscription(sub, fallbackToAll: !sub.isCombinedGroup).length} серв.)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  for (final p in controller.sortProfiles(controller.settings.visibleProfiles))
+                    DropdownMenuItem(
+                      value: 'profile:${p.id}',
+                      child: Text(
+                        'Сервер: ${p.displayName}',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                 ],
                 onChanged: (v) => setLocal(() => action = v ?? action),
               ),

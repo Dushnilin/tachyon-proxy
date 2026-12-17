@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -7,6 +8,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     static let appGroupId =
         (Bundle.main.object(forInfoDictionaryKey: "TachyonAppGroupIdentifier") as? String)
         ?? "group.app.tachyon.proxy"
+    static let lastErrorDefaultsKey = "tachyon_last_tunnel_error"
+    static let lastErrorFileName = "last_tunnel_error.txt"
+
+    private static let clashSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpMaximumConnectionsPerHost = 2
+        config.timeoutIntervalForRequest = 1.0
+        config.timeoutIntervalForResource = 1.5
+        return URLSession(configuration: config)
+    }()
 
     private let engineQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.engine", qos: .userInitiated)
     private let netMonitorQueue = DispatchQueue(label: "app.tachyon.proxy.tunnel.netmonitor")
@@ -42,6 +57,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         setenv("TACHYON_WORKERS", "2", 0)
         setenv("TOKIO_WORKER_THREADS", "2", 0)
+        persistLastError("")
         let protoConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let rawConfig = (options?["config"] as? String)
             ?? (protoConfig?["config"] as? String)
@@ -50,7 +66,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         guard !rawConfig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let err = makeError("Пустая конфигурация туннеля")
-            lastErrorMessage = err.localizedDescription
+            persistLastError(err.localizedDescription)
             completionHandler(err)
             return
         }
@@ -81,7 +97,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self = self else { return }
             if let error = error {
-                self.lastErrorMessage = "Не удалось применить сетевые настройки iOS: \(error.localizedDescription)"
+                self.persistLastError("Не удалось применить сетевые настройки iOS: \(error.localizedDescription)")
                 completionHandler(error)
                 return
             }
@@ -110,7 +126,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 if !proxyOnly && tunFd < 0 {
                     let err = self.makeError("Не найден файловый дескриптор utun интерфейса NEPacketTunnelProvider")
-                    self.lastErrorMessage = err.localizedDescription
+                    self.persistLastError(err.localizedDescription)
                     completionHandler(err)
                     return
                 }
@@ -130,13 +146,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 if rc != 0 {
                     let detail = Self.consumeCoreLastError() ?? "код ошибки \(rc)"
-                    self.lastErrorMessage = detail
+                    self.persistLastError(detail)
                     self.appendLogLine("[ERROR] tachyon_core_start failed: \(detail)")
                     completionHandler(self.makeError(detail))
                     return
                 }
 
-                self.lastErrorMessage = ""
+                self.persistLastError("")
                 self.startPathMonitor()
                 self.installMemoryPressureMonitor()
                 completionHandler(nil)
@@ -178,6 +194,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.memoryPressureSource?.cancel()
             self.memoryPressureSource = nil
             _ = tachyon_core_stop()
+            if let coreErr = Self.consumeCoreLastError(), !coreErr.isEmpty {
+                self.persistLastError(coreErr)
+            } else if self.lastErrorMessage.isEmpty,
+                      let reasonMsg = Self.describeStopReason(reason) {
+                self.persistLastError(reasonMsg)
+            }
             completionHandler()
         }
     }
@@ -298,10 +320,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 var filesMeta: [String: [String: Any]] = [:]
                 if let items = try? fm.contentsOfDirectory(at: listsDir, includingPropertiesForKeys: nil) {
                     for url in items where url.pathExtension.lowercased() == "trs" {
-                        if let fileData = try? Data(contentsOf: url) {
+                        if let meta = Self.sha256Hex(fileURL: url) {
                             filesMeta[url.lastPathComponent] = [
-                                "size": fileData.count,
-                                "hash": Self.fnv1a64Hex(fileData),
+                                "size": meta.size,
+                                "hash": meta.hash,
                             ]
                         }
                     }
@@ -701,43 +723,111 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private static func queryClashJson(path: String, timeout: TimeInterval) -> [String: Any]? {
         guard let url = URL(string: "http://127.0.0.1:19090\(path)") else { return nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: timeout
+        )
+        request.httpMethod = "GET"
         let sem = DispatchSemaphore(value: 0)
         var result: [String: Any]?
-        session.dataTask(with: url) { data, _, _ in
+        let task = clashSession.dataTask(with: request) { data, _, _ in
             if let data = data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 result = obj
             }
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout)
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            task.cancel()
+        }
         return result
     }
 
     private static func postClashTrim(timeout: TimeInterval) {
         guard let url = URL(string: "http://127.0.0.1:19090/tachyon/memory/trim") else { return }
-        var req = URLRequest(url: url, timeoutInterval: timeout)
+        var req = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: timeout
+        )
         req.httpMethod = "POST"
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        let session = URLSession(configuration: config)
-        session.dataTask(with: req) { _, _, _ in
-            session.finishTasksAndInvalidate()
-        }.resume()
+        clashSession.dataTask(with: req) { _, _, _ in }.resume()
     }
 
-    private static func fnv1a64Hex(_ data: Data) -> String {
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in data {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100000001b3
+    private static func sha256Hex(fileURL: URL) -> (size: Int64, hash: String)? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
         }
-        return String(format: "%016llx", hash)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var totalSize: Int64 = 0
+        while true {
+            let chunk: Data? = autoreleasepool {
+                if #available(iOS 13.4, *) {
+                    do {
+                        return try handle.read(upToCount: 65_536)
+                    } catch {
+                        return nil
+                    }
+                } else {
+                    let data = handle.readData(ofLength: 65_536)
+                    return data.isEmpty ? nil : data
+                }
+            }
+            guard let chunk = chunk, !chunk.isEmpty else {
+                break
+            }
+            totalSize += Int64(chunk.count)
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return (totalSize, hex)
+    }
+
+    private func persistLastError(_ message: String) {
+        lastErrorMessage = message
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let defaults = UserDefaults(suiteName: Self.appGroupId) {
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: Self.lastErrorDefaultsKey)
+            } else {
+                defaults.set(trimmed, forKey: Self.lastErrorDefaultsKey)
+            }
+        }
+        let errFile = workingDirectory.appendingPathComponent(Self.lastErrorFileName)
+        if trimmed.isEmpty {
+            try? FileManager.default.removeItem(at: errFile)
+        } else {
+            try? trimmed.write(to: errFile, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func describeStopReason(_ reason: NEProviderStopReason) -> String? {
+        switch reason {
+        case .providerFailed:
+            return "Расширение PacketTunnel завершилось с ошибкой"
+        case .configurationFailed:
+            return "Ошибка конфигурации VPN iOS"
+        case .connectionFailed:
+            return "Не удалось установить VPN-соединение"
+        case .noNetworkAvailable:
+            return "Отсутствует доступная сеть"
+        case .unrecoverableNetworkChange:
+            return "Сеть изменилась, соединение сброшено"
+        case .providerDisabled, .configurationDisabled, .configurationRemoved:
+            return "Профиль VPN отключён или удалён в настройках iOS"
+        case .idleTimeout:
+            return "Туннель остановлен системой по таймауту простоя"
+        case .authenticationCanceled:
+            return "Авторизация VPN отменена"
+        case .none, .userInitiated, .superceded:
+            return nil
+        @unknown default:
+            return nil
+        }
     }
 
     private func makeError(_ message: String) -> NSError {

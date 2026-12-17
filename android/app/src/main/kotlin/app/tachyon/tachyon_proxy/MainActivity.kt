@@ -141,6 +141,7 @@ class MainActivity : FlutterFragmentActivity() {
                     pending.serverName,
                     pending.mtu,
                     pending.proxyOnly,
+                    pending.forceStart,
                 )
                 pending.result.success(null)
             } else {
@@ -149,14 +150,25 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
-    private val stateListener = TunnelStateHolder.Listener { _, error ->
+    private val stateListener = TunnelStateHolder.Listener { state, error ->
+        val pausedWifi = TunnelStateHolder.pausedByWifiSsid
+        val statusName = if (state == TunnelStateHolder.State.Stopped && pausedWifi.isNotEmpty()) {
+            "paused_wifi"
+        } else {
+            when (state) {
+                TunnelStateHolder.State.Stopped -> "disconnected"
+                TunnelStateHolder.State.Starting -> "connecting"
+                TunnelStateHolder.State.Running -> "connected"
+                TunnelStateHolder.State.Failed -> "failed"
+            }
+        }
         runOnUiThread {
             eventSink?.success(
                 mapOf(
                     "type" to "state",
-                    "status" to TunnelStateHolder.stateName(),
+                    "status" to statusName,
                     "error" to (error ?: ""),
-                    "pausedWifiSsid" to TunnelStateHolder.pausedByWifiSsid,
+                    "pausedWifiSsid" to pausedWifi,
                 ),
             )
         }
@@ -562,6 +574,7 @@ class MainActivity : FlutterFragmentActivity() {
         val serverName = call.argument<String>("serverName").orEmpty()
         val mtu = call.argument<Int>("mtu") ?: 9000
         val proxyOnly = call.argument<Boolean>("proxyOnly") ?: false
+        val forceStart = call.argument<Boolean>("forceStart") ?: true
 
         submitTask(ioExecutor, Runnable {
             // Проверяем конфигурацию до запроса разрешения: если она невалидна,
@@ -598,12 +611,21 @@ class MainActivity : FlutterFragmentActivity() {
                 if (!proxyOnly) {
                     val prepare = VpnService.prepare(this)
                     if (prepare != null) {
-                        pendingStart = PendingStart(config, allowedApps, disallowedApps, serverName, mtu, proxyOnly, result)
+                        pendingStart = PendingStart(
+                            config,
+                            allowedApps,
+                            disallowedApps,
+                            serverName,
+                            mtu,
+                            proxyOnly,
+                            forceStart,
+                            result,
+                        )
                         vpnPermission.launch(prepare)
                         return@runOnUiThread
                     }
                 }
-                startTunnel(config, allowedApps, disallowedApps, serverName, mtu, proxyOnly)
+                startTunnel(config, allowedApps, disallowedApps, serverName, mtu, proxyOnly, forceStart)
                 result.success(null)
             }
         })
@@ -619,12 +641,20 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     /** Текущее состояние туннеля. */
-    private fun currentStatus(): Map<String, Any?> = mapOf(
-        "status" to TunnelStateHolder.stateName(),
-        "error" to (TunnelStateHolder.error ?: ""),
-        "server" to TunnelStateHolder.serverName,
-        "pausedWifiSsid" to TunnelStateHolder.pausedByWifiSsid,
-    )
+    private fun currentStatus(): Map<String, Any?> {
+        val pausedWifi = TunnelStateHolder.pausedByWifiSsid
+        val statusName = if (TunnelStateHolder.state == TunnelStateHolder.State.Stopped && pausedWifi.isNotEmpty()) {
+            "paused_wifi"
+        } else {
+            TunnelStateHolder.stateName()
+        }
+        return mapOf(
+            "status" to statusName,
+            "error" to (TunnelStateHolder.error ?: ""),
+            "server" to TunnelStateHolder.serverName,
+            "pausedWifiSsid" to pausedWifi,
+        )
+    }
 
     /** Версия нативного ядра. */
     private fun handleVersion(result: MethodChannel.Result) {
@@ -1104,6 +1134,7 @@ class MainActivity : FlutterFragmentActivity() {
         serverName: String,
         mtu: Int,
         proxyOnly: Boolean = false,
+        forceStart: Boolean = true,
     ) {
         val intent = Intent(this, TachyonVpnService::class.java).apply {
             action = TachyonVpnService.ACTION_START
@@ -1111,6 +1142,7 @@ class MainActivity : FlutterFragmentActivity() {
             putExtra(TachyonVpnService.EXTRA_SERVER_NAME, serverName)
             putExtra(TachyonVpnService.EXTRA_MTU, mtu)
             putExtra(TachyonVpnService.EXTRA_PROXY_ONLY, proxyOnly)
+            putExtra(TachyonVpnService.EXTRA_FORCE_START, forceStart)
             putStringArrayListExtra(
                 TachyonVpnService.EXTRA_ALLOWED_PACKAGES,
                 ArrayList(allowedApps),
@@ -1139,6 +1171,7 @@ class MainActivity : FlutterFragmentActivity() {
         val serverName: String,
         val mtu: Int,
         val proxyOnly: Boolean,
+        val forceStart: Boolean,
         val result: MethodChannel.Result,
     )
 

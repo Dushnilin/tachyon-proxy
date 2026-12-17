@@ -4830,12 +4830,14 @@ class LinkParser {
       }
     }
 
-    if (tls == null || tls['enabled'] == false) {
-      rest['security'] = 'none';
-    } else if (reality?['enabled'] == true) {
-      rest['security'] = 'reality';
-    } else {
-      rest['security'] = 'tls';
+    if (type != 'fptn') {
+      if (tls == null || tls['enabled'] == false) {
+        rest['security'] = 'none';
+      } else if (reality?['enabled'] == true) {
+        rest['security'] = 'reality';
+      } else {
+        rest['security'] = 'tls';
+      }
     }
     if (utls?['fingerprint'] != null) {
       final normFp = normalizeUtlsFingerprint(utls!['fingerprint'].toString());
@@ -4887,7 +4889,7 @@ class LinkParser {
       password: password,
       method: method,
       transport: transportType,
-      sni: (tls?['server_name'] ?? '').toString(),
+      sni: (tls?['server_name'] ?? (type == 'fptn' ? (rest['sni'] ?? '') : '')).toString(),
       alpn: ((tls?['alpn'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(growable: false),

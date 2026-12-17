@@ -31,12 +31,21 @@ class AppController extends ChangeNotifier {
     required this.bridge,
     required this.lists,
     this.clashApiBase = 'http://127.0.0.1:19090',
-  });
+    this.listRestartGracePeriod = const Duration(seconds: 15),
+    this.failoverGracePeriod = const Duration(seconds: 35),
+    DateTime Function()? nowProvider,
+    this.urlPingProbeOverride,
+  }) : _now = nowProvider ?? DateTime.now;
 
   final SettingsStore store;
   final CoreBridge bridge;
   final ListsRepository lists;
   final String clashApiBase;
+  final Duration listRestartGracePeriod;
+  final Duration failoverGracePeriod;
+  final DateTime Function() _now;
+  @visibleForTesting
+  final Future<int> Function()? urlPingProbeOverride;
 
   AppSettings _settings = const AppSettings();
   TunnelState _tunnel = const TunnelState();
@@ -143,13 +152,38 @@ class AppController extends ChangeNotifier {
   final Map<String, Map<String, int>> _serviceServerPings = {};
   bool _probingMultiServices = false;
 
-  /// Счётчики для фонового Smart Failover и автосмены профиля DPI по типу сети.
+  /// Счётчики фонового failover и автосмены профиля по типу сети.
   int _pollTickCount = 0;
   int _consecutiveWatchdogFails = 0;
   String _lastNetType = '';
   String _lastTunnelNetType = '';
   bool _pollingTrafficInFlight = false;
   int _trafficPollGeneration = 0;
+  DateTime? _lastConnectedAt;
+  int _tunnelStartEpoch = 0;
+  Set<String> _activeConfigTrsIds = const {};
+  final Set<String> _pendingListRestartIds = <String>{};
+  int? _pendingListRestartEpoch;
+  Timer? _deferredListRestartTimer;
+  Future<void>? _activeRestartFuture;
+  bool _restartQueued = false;
+  Future<void>? _inFlightEnsureListsFuture;
+  bool _ensureListsNeedsRescan = false;
+  bool _ensureListsPendingRestart = false;
+  bool _disposed = false;
+
+  @visibleForTesting
+  DateTime? get lastConnectedAtForTest => _lastConnectedAt;
+
+  @visibleForTesting
+  int get tunnelStartEpochForTest => _tunnelStartEpoch;
+
+  @visibleForTesting
+  Future<void> runFailoverCheckForTest({bool immediate = false}) =>
+      _runFailoverCheck(immediate: immediate);
+
+  @visibleForTesting
+  Future<void> pollTrafficOnceForTest() => _pollTrafficOnce();
 
   /// Состояние подключённого Wi-Fi, метаданных физической сети и режима «Домашний интернет».
   String _currentWifiSsid = '';
@@ -163,7 +197,7 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.2.5';
+  static const String appVersion = '0.2.6';
 
   /// Возвращает `true`, если строка является поддерживаемой зашифрованной ссылкой подписки.
   static bool isEncryptedSubscriptionLink(String raw) {
@@ -217,6 +251,8 @@ class AppController extends ChangeNotifier {
   bool get adBlockEnabled => _settings.adBlockEnabled;
   bool get autoSuppressUpstreamFakeIp => _settings.autoSuppressUpstreamFakeIp;
   bool get upstreamFakeIpDetected => _upstreamFakeIpDetected;
+  String? _lastDuplicateSubscriptionId;
+  String? get lastDuplicateSubscriptionId => _lastDuplicateSubscriptionId;
   bool _loadingSubscription = false;
   bool get loadingSubscription => _loadingSubscription;
   List<DnsResult> get dnsResults => _dnsResults;
@@ -377,9 +413,24 @@ class AppController extends ChangeNotifier {
 
     final native = await bridge.status();
     _tunnel = _withServer(native);
+    if (native.status == VpnStatus.connected) {
+      _lastConnectedAt = _now();
+      _tunnelStartEpoch++;
+    }
     try {
       filesDirPath = await bridge.filesDir();
     } catch (_) {}
+    if (native.status == VpnStatus.connected) {
+      final cfg = buildConfig();
+      if (cfg != null) {
+        _activeConfigTrsIds = _extractLocalTrsTags(
+          cfg.encode(
+            suppressFakeIp: _upstreamFakeIpDetected,
+            adBlockEnabled: _settings.adBlockEnabled,
+          ),
+        );
+      }
+    }
     try {
       final nativeAppVer = _normalizeAppVersion(await bridge.appVersion());
       if (nativeAppVer.isNotEmpty) {
@@ -480,39 +531,58 @@ class AppController extends ChangeNotifier {
 
   /// Проверяет, разрешён ли профиль текущими фильтрами исключения стран, протоколов и регулярных выражений.
   bool isProfileAllowedByFilters(Profile p, {SubscriptionEntry? contextSub}) {
+    final useOnlyGroupFilters = contextSub != null &&
+        contextSub.isCombinedGroup &&
+        contextSub.independentFilters;
     final sub = p.subscriptionId.isEmpty
         ? null
         : _settings.subscriptions.where((s) => s.id == p.subscriptionId).firstOrNull;
-    final exCountries = <String>[
-      ..._settings.balancer.excludedCountries,
-      if (sub != null) ...sub.excludedCountries,
-      if (contextSub != null && contextSub.id != sub?.id)
-        ...contextSub.excludedCountries,
-    ];
-    final exProtocols = <String>[
-      ..._settings.balancer.excludedProtocols,
-      if (sub != null) ...sub.excludedProtocols,
-      if (contextSub != null && contextSub.id != sub?.id)
-        ...contextSub.excludedProtocols,
-    ];
-    final incRegexes = <String>[
-      if (_settings.balancer.includeRegex.trim().isNotEmpty)
-        _settings.balancer.includeRegex.trim(),
-      if (sub != null && sub.includeRegex.trim().isNotEmpty) sub.includeRegex.trim(),
-      if (contextSub != null &&
-          contextSub.id != sub?.id &&
-          contextSub.includeRegex.trim().isNotEmpty)
-        contextSub.includeRegex.trim(),
-    ];
-    final excRegexes = <String>[
-      if (_settings.balancer.excludeRegex.trim().isNotEmpty)
-        _settings.balancer.excludeRegex.trim(),
-      if (sub != null && sub.excludeRegex.trim().isNotEmpty) sub.excludeRegex.trim(),
-      if (contextSub != null &&
-          contextSub.id != sub?.id &&
-          contextSub.excludeRegex.trim().isNotEmpty)
-        contextSub.excludeRegex.trim(),
-    ];
+    final exCountries = useOnlyGroupFilters
+        ? contextSub.excludedCountries
+        : <String>[
+            ..._settings.balancer.excludedCountries,
+            if (sub != null) ...sub.excludedCountries,
+            if (contextSub != null && contextSub.id != sub?.id)
+              ...contextSub.excludedCountries,
+          ];
+    final exProtocols = useOnlyGroupFilters
+        ? contextSub.excludedProtocols
+        : <String>[
+            ..._settings.balancer.excludedProtocols,
+            if (sub != null) ...sub.excludedProtocols,
+            if (contextSub != null && contextSub.id != sub?.id)
+              ...contextSub.excludedProtocols,
+          ];
+    final incRegexes = useOnlyGroupFilters
+        ? <String>[
+            if (contextSub.includeRegex.trim().isNotEmpty)
+              contextSub.includeRegex.trim(),
+          ]
+        : <String>[
+            if (_settings.balancer.includeRegex.trim().isNotEmpty)
+              _settings.balancer.includeRegex.trim(),
+            if (sub != null && sub.includeRegex.trim().isNotEmpty)
+              sub.includeRegex.trim(),
+            if (contextSub != null &&
+                contextSub.id != sub?.id &&
+                contextSub.includeRegex.trim().isNotEmpty)
+              contextSub.includeRegex.trim(),
+          ];
+    final excRegexes = useOnlyGroupFilters
+        ? <String>[
+            if (contextSub.excludeRegex.trim().isNotEmpty)
+              contextSub.excludeRegex.trim(),
+          ]
+        : <String>[
+            if (_settings.balancer.excludeRegex.trim().isNotEmpty)
+              _settings.balancer.excludeRegex.trim(),
+            if (sub != null && sub.excludeRegex.trim().isNotEmpty)
+              sub.excludeRegex.trim(),
+            if (contextSub != null &&
+                contextSub.id != sub?.id &&
+                contextSub.excludeRegex.trim().isNotEmpty)
+              contextSub.excludeRegex.trim(),
+          ];
     if (exCountries.isEmpty &&
         exProtocols.isEmpty &&
         incRegexes.isEmpty &&
@@ -526,6 +596,20 @@ class AppController extends ChangeNotifier {
       includeRegexes: incRegexes,
       excludeRegexes: excRegexes,
     );
+  }
+
+  /// Возвращает серверы подписки или группы после применения её фильтров.
+  List<Profile> effectiveProfilesForSubscription(
+    SubscriptionEntry sub, {
+    bool fallbackToAll = true,
+  }) {
+    final raw = _settings.profilesForSubscription(sub.id);
+    if (raw.isEmpty) return const [];
+    final filtered = raw
+        .where((p) => isProfileAllowedByFilters(p, contextSub: sub))
+        .toList(growable: false);
+    if (filtered.isNotEmpty) return filtered;
+    return fallbackToAll ? raw : const [];
   }
 
   /// Возвращает интервал автообновления подписки в миллисекундах.
@@ -601,10 +685,29 @@ class AppController extends ChangeNotifier {
   }
 
   /// Докачивает отсутствующие на диске `.trs` файлы из `tachyon-lists`
-  /// для всех активных `serviceRoutes` (YouTube, Discord, Telegram, Сайты РФ и др.)
-  /// и включённых пользователем списков `ruleSets`.
-  Future<void> ensureRequiredListsDownloaded() async {
+  /// для всех активных `serviceRoutes` и включённых пользователем списков `ruleSets`.
+  Future<void> ensureRequiredListsDownloaded({bool restartOnNew = true}) async {
     if (filesDirPath.isEmpty) return;
+    if (restartOnNew) {
+      _ensureListsPendingRestart = true;
+    }
+    if (_inFlightEnsureListsFuture != null) {
+      _ensureListsNeedsRescan = true;
+      await _inFlightEnsureListsFuture;
+      if (!_ensureListsNeedsRescan) return;
+    }
+    final future = _runEnsureRequiredListsDownloaded();
+    _inFlightEnsureListsFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_inFlightEnsureListsFuture, future)) {
+        _inFlightEnsureListsFuture = null;
+      }
+    }
+  }
+
+  Set<String> _collectRequiredListIds() {
     final requiredIds = <String>{};
     final multiSet = _settings.balancer.multiServiceEnabled
         ? _settings.balancer.multiServices.toSet()
@@ -633,31 +736,145 @@ class AppController extends ChangeNotifier {
         requiredIds.add('android_ads_block');
       }
     }
-    var downloadedAny = false;
-    for (final id in requiredIds) {
-      try {
-        final file = File(lists.pathFor(id));
-        if (!file.existsSync() || file.lengthSync() < 8) {
-          final res = await lists.download(id);
-          if (res.startsWith('/') || res.contains(RegExp(r'^[A-Z]:'))) {
-            downloadedAny = true;
-            final size = await lists.sizeOf(id);
-            final sets = _settings.ruleSets.map((set) {
-              if (set.id != id) return set;
-              return set.copyWith(
-                path: res,
-                sizeBytes: size,
-                updatedAt: DateTime.now().millisecondsSinceEpoch,
-              );
-            }).toList();
-            await _update(_settings.copyWith(ruleSets: sets));
+    return requiredIds;
+  }
+
+  Future<void> _runEnsureRequiredListsDownloaded() async {
+    final downloadedTotal = <String>{};
+    do {
+      _ensureListsNeedsRescan = false;
+      final requiredIds = _collectRequiredListIds();
+      for (final id in requiredIds) {
+        try {
+          final file = File(lists.pathFor(id));
+          if (!file.existsSync() || file.lengthSync() < 8) {
+            final res = await lists.download(id);
+            if (res.startsWith('/') || res.contains(RegExp(r'^[A-Z]:'))) {
+              downloadedTotal.add(id);
+              final size = await lists.sizeOf(id);
+              final sets = _settings.ruleSets.map((set) {
+                if (set.id != id) return set;
+                return set.copyWith(
+                  path: res,
+                  sizeBytes: size,
+                  updatedAt: _now().millisecondsSinceEpoch,
+                );
+              }).toList();
+              await _update(_settings.copyWith(ruleSets: sets));
+            }
           }
+        } catch (_) {}
+      }
+    } while (_ensureListsNeedsRescan);
+
+    final shouldScheduleRestart = _ensureListsPendingRestart;
+    _ensureListsPendingRestart = false;
+    if (shouldScheduleRestart && downloadedTotal.isNotEmpty) {
+      _scheduleOrRunListRestart(downloadedTotal);
+    }
+  }
+
+  Set<String> _extractLocalTrsTags(String encodedConfigJson) {
+    try {
+      final decoded = jsonDecode(encodedConfigJson);
+      if (decoded is! Map) return const {};
+      final route = decoded['route'];
+      if (route is! Map) return const {};
+      final ruleSets = route['rule_set'];
+      if (ruleSets is! List) return const {};
+      final tags = <String>{};
+      for (final item in ruleSets) {
+        if (item is Map &&
+            item['type'] == 'local' &&
+            item['format'] == 'trs') {
+          final tag = (item['tag'] as String?)?.trim() ?? '';
+          if (tag.isNotEmpty) tags.add(tag);
         }
-      } catch (_) {}
+      }
+      return tags;
+    } catch (_) {
+      return const {};
     }
-    if (downloadedAny && _tunnel.status.isActive) {
-      await _restartActiveTunnel();
+  }
+
+  void _scheduleOrRunListRestart(Set<String> downloadedIds) {
+    if (!_tunnel.status.isActive && _tunnel.status != VpnStatus.connecting) {
+      return;
     }
+    final nextConfig = buildConfig();
+    if (nextConfig == null) return;
+    final nextTrsIds = _extractLocalTrsTags(
+      nextConfig.encode(
+        suppressFakeIp: _upstreamFakeIpDetected,
+        adBlockEnabled: _settings.adBlockEnabled,
+      ),
+    );
+    final newlyActiveIds = downloadedIds
+        .where((id) => nextTrsIds.contains(id) && !_activeConfigTrsIds.contains(id))
+        .toSet();
+    if (newlyActiveIds.isEmpty) {
+      return;
+    }
+    if (_pendingListRestartEpoch != _tunnelStartEpoch) {
+      _pendingListRestartIds.clear();
+      _pendingListRestartEpoch = _tunnelStartEpoch;
+    }
+    _pendingListRestartIds.addAll(newlyActiveIds);
+    _maybeTriggerDeferredListRestart();
+  }
+
+  void _maybeTriggerDeferredListRestart() {
+    if (_disposed || _pendingListRestartIds.isEmpty) return;
+    if (_pendingListRestartEpoch != _tunnelStartEpoch) {
+      _clearPendingListRestart();
+      return;
+    }
+    if (_tunnel.status == VpnStatus.connecting) {
+      return;
+    }
+    if (!_tunnel.status.isActive) {
+      _clearPendingListRestart();
+      return;
+    }
+    final stillMissing = _pendingListRestartIds
+        .any((id) => !_activeConfigTrsIds.contains(id));
+    if (!stillMissing) {
+      _clearPendingListRestart();
+      return;
+    }
+
+    final connectedAt = _lastConnectedAt;
+    final now = _now();
+    final elapsed = connectedAt == null
+        ? Duration.zero
+        : now.difference(connectedAt);
+    if (connectedAt == null || elapsed < listRestartGracePeriod) {
+      final remaining = connectedAt == null
+          ? listRestartGracePeriod
+          : (listRestartGracePeriod - elapsed);
+      if (_deferredListRestartTimer?.isActive ?? false) {
+        return;
+      }
+      final expectedEpoch = _tunnelStartEpoch;
+      _deferredListRestartTimer = Timer(remaining, () {
+        _deferredListRestartTimer = null;
+        if (expectedEpoch != _tunnelStartEpoch || !_tunnel.status.isActive) {
+          return;
+        }
+        _maybeTriggerDeferredListRestart();
+      });
+      return;
+    }
+
+    _clearPendingListRestart();
+    unawaited(_restartActiveTunnel());
+  }
+
+  void _clearPendingListRestart() {
+    _pendingListRestartIds.clear();
+    _pendingListRestartEpoch = null;
+    _deferredListRestartTimer?.cancel();
+    _deferredListRestartTimer = null;
   }
 
   /// Удаляет полные дубликаты серверов, гарантирует уникальность `id` каждого сервера
@@ -852,7 +1069,7 @@ class AppController extends ChangeNotifier {
     Duration timeout = const Duration(seconds: 4),
   }) async {
     final deadline = DateTime.now().add(timeout);
-    while (DateTime.now().isBefore(deadline)) {
+    while (!_disposed && DateTime.now().isBefore(deadline)) {
       try {
         final s = await Socket.connect(
           '127.0.0.1',
@@ -862,52 +1079,80 @@ class AppController extends ChangeNotifier {
         s.destroy();
         return true;
       } catch (_) {
+        if (_disposed) return false;
         await Future<void>.delayed(const Duration(milliseconds: 120));
       }
     }
     return false;
   }
 
-  /// Перезапускает активный туннель с новой конфигурацией без разрыва VPN-сессии.
-  Future<void> _restartActiveTunnel() async {
-    for (var i = 0; i < 20 && _tunnel.status.isBusy; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+  /// Перезапускает активный туннель с новой конфигурацией, объединяя пересекающиеся запросы.
+  Future<void> _restartActiveTunnel() {
+    if (_activeRestartFuture != null) {
+      _restartQueued = true;
+      return _activeRestartFuture!;
     }
-    if (!_tunnel.status.isActive) return;
+    final future = _performRestartActiveTunnel();
+    _activeRestartFuture = future;
+    return future.whenComplete(() {
+      if (identical(_activeRestartFuture, future)) {
+        _activeRestartFuture = null;
+      }
+    });
+  }
 
-    final config = buildConfig();
-    if (config == null) return;
+  Future<void> _performRestartActiveTunnel() async {
+    do {
+      _restartQueued = false;
+      for (var i = 0; i < 20 && _tunnel.status.isBusy; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (!_tunnel.status.isActive) return;
 
-    _activeBalancerWinner = null;
-    _nodeTelemetry.clear();
-    _lastTunnelNetType = _lastNetType;
+      final config = buildConfig();
+      if (config == null) return;
 
-    final currentServer = _settings.routingMode == RoutingMode.desync
-        ? 'Режим Десинхронизации (Desync)'
-        : (selectedProfile?.name ?? (config.profile.name.isNotEmpty ? config.profile.name : ''));
+      _activeBalancerWinner = null;
+      _nodeTelemetry.clear();
+      _lastTunnelNetType = _lastNetType;
 
-    final error = await bridge.start(
-      config.encode(
+      final currentServer = _settings.routingMode == RoutingMode.desync
+          ? 'Режим Десинхронизации (Desync)'
+          : (selectedProfile?.name ?? (config.profile.name.isNotEmpty ? config.profile.name : ''));
+
+      final encodedConfig = config.encode(
         suppressFakeIp: _upstreamFakeIpDetected,
         adBlockEnabled: _settings.adBlockEnabled,
-      ),
-      allowedApps: _allowedApps,
-      disallowedApps: _disallowedApps,
-      serverName: currentServer,
-      mtu: config.effectiveTunMtu,
-      proxyOnly: _settings.proxyOnly,
-    );
-    if (error != null) {
-      _lastError = error;
-      notifyListeners();
-      return;
-    }
+      );
+      final nextTrsIds = _extractLocalTrsTags(encodedConfig);
 
-    _tunnel = _tunnel.copyWith(
-      serverName: currentServer.isNotEmpty ? currentServer : config.profile.name,
-    );
-    notifyListeners();
-    await _waitForLocalProxyReady();
+      final error = await bridge.start(
+        encodedConfig,
+        allowedApps: _allowedApps,
+        disallowedApps: _disallowedApps,
+        serverName: currentServer,
+        mtu: config.effectiveTunMtu,
+        proxyOnly: _settings.proxyOnly,
+      );
+      if (_disposed || error != null) {
+        if (!_disposed && error != null) {
+          _lastError = error;
+          notifyListeners();
+        }
+        return;
+      }
+
+      _activeConfigTrsIds = nextTrsIds;
+      _lastConnectedAt = _now();
+      _consecutiveWatchdogFails = 0;
+      _clearPendingListRestart();
+
+      _tunnel = _tunnel.copyWith(
+        serverName: currentServer.isNotEmpty ? currentServer : config.profile.name,
+      );
+      notifyListeners();
+      await _waitForLocalProxyReady();
+    } while (!_disposed && _restartQueued && _tunnel.status.isActive);
   }
 
   /// Добавляет или обновляет профиль в списке (сохраняя позицию при редактировании).
@@ -1135,6 +1380,13 @@ class AppController extends ChangeNotifier {
     Set<String>? selectedServerKeys,
     String? targetSubId,
     String? networkScope,
+    String? fptnObfuscation,
+    String? fptnSni,
+    int? fptnMtu,
+    String? fptnNetwork,
+    List<String>? excludedCountries,
+    String? includeRegex,
+    String? excludeRegex,
     bool selectBalancer = true,
   }) async {
     final cleanToken = rawToken.trim();
@@ -1152,13 +1404,21 @@ class AppController extends ChangeNotifier {
       existing = _settings.subscriptions.where((s) => s.id == targetSubId).firstOrNull;
     }
     existing ??= _settings.subscriptions
-        .where(
-          (s) =>
-              s.isFptnToken &&
-              (s.name.toLowerCase() == desiredName.toLowerCase() || s.url.trim() == cleanToken),
-        )
+        .where((s) => s.isFptnToken && s.url.trim() == cleanToken)
         .firstOrNull;
-    existing ??= _settings.subscriptions.where((s) => s.isFptnToken).firstOrNull;
+    if (desiredName.toLowerCase() != 'fptn') {
+      existing ??= _settings.subscriptions
+          .where(
+            (s) =>
+                s.isFptnToken &&
+                s.name.trim().toLowerCase() == desiredName.toLowerCase(),
+          )
+          .firstOrNull;
+    } else {
+      existing ??= _settings.subscriptions
+          .where((s) => s.isFptnToken && s.name.trim().toLowerCase() == 'fptn')
+          .firstOrNull;
+    }
 
     final subId =
         existing?.id ?? 's${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
@@ -1199,56 +1459,42 @@ class AppController extends ChangeNotifier {
         p.subscriptionId == subId ||
         (p.type == 'fptn' && !otherFptnSubIds.contains(p.subscriptionId));
 
-    // Сохраняем пользовательские привязки к сети (Wi-Fi / Мобильная) со старых серверов FPTN
-    final prevScopes = <String, String>{
-      for (final p in _settings.profiles)
-        if (belongsToThisFptnGroup(p) && p.networkScope != 'all')
-          fptnServerKey(p): p.networkScope,
-    };
+    // Сохраняем пользовательские привязки к сети и индивидуальные FPTN-переопределения со старых серверов
+    final prevExtraOverrides = <String, Map<String, dynamic>>{};
+    final prevSniOverrides = <String, String>{};
+    for (final p in _settings.profiles) {
+      if (!belongsToThisFptnGroup(p)) continue;
+      final key = fptnServerKey(p);
+      final ov = <String, dynamic>{};
+      if (p.networkScope != 'all') ov['network_scope'] = p.networkScope;
+      for (final k in const ['obfuscation', 'bypass_method', 'sni', 'mtu', 'network_list']) {
+        final v = p.extra[k];
+        if (v != null && v.toString().trim().isNotEmpty) {
+          ov[k] = v;
+        }
+      }
+      if (ov.isNotEmpty) prevExtraOverrides[key] = ov;
+      if (p.sni.trim().isNotEmpty) prevSniOverrides[key] = p.sni.trim();
+    }
 
     final scopedFresh = [
       for (final p in filtered)
-        if (prevScopes.containsKey(fptnServerKey(p)))
-          Profile.fromJson({
+        () {
+          final key = fptnServerKey(p);
+          final ov = prevExtraOverrides[key];
+          final prevSni = prevSniOverrides[key];
+          return Profile.fromJson({
             ...p.toJson(),
+            if (p.sni.isEmpty && prevSni != null) 'sni': prevSni,
             'subscriptionId': subId,
-            'extra': {
-              ...p.extra,
-              'network_scope': prevScopes[fptnServerKey(p)],
-            },
-          })
-        else
-          Profile.fromJson({
-            ...p.toJson(),
-            'subscriptionId': subId,
-          }),
+            if (ov != null)
+              'extra': {
+                ...p.extra,
+                ...ov,
+              },
+          });
+        }(),
     ];
-
-    try {
-      if (filesDirPath.isNotEmpty) {
-        final cacheFile = File('$filesDirPath/subs/$subId.txt');
-        await cacheFile.parent.create(recursive: true);
-        final outboundsList = scopedFresh.map((p) => p.toOutbound(tag: p.name)).toList();
-        await cacheFile.writeAsString(jsonEncode(outboundsList));
-      }
-    } catch (_) {}
-
-    final prevSubOutboundsJson = jsonEncode(
-      _settings.profiles
-          .where(belongsToThisFptnGroup)
-          .map((p) => p.toOutbound(tag: p.name))
-          .toList(),
-    );
-    final nextSubOutboundsJson = jsonEncode(
-      scopedFresh.map((p) => p.toOutbound(tag: p.name)).toList(),
-    );
-    final nodesChanged = prevSubOutboundsJson != nextSubOutboundsJson;
-
-    // Удаляем старые серверы этой FPTN-группы И старые разрозненные серверы FPTN
-    final otherProfiles = _settings.profiles
-        .where((p) => !belongsToThisFptnGroup(p))
-        .toList(growable: false);
-    final updatedProfiles = [...otherProfiles, ...scopedFresh];
 
     final savedKeys = (selectedServerKeys != null &&
             selectedServerKeys.isNotEmpty &&
@@ -1258,15 +1504,66 @@ class AppController extends ChangeNotifier {
             ? const <String>[]
             : (existing?.selectedServerKeys ?? const <String>[]));
 
+    final nextExCountries = excludedCountries ?? existing?.excludedCountries ?? const <String>[];
+    final nextIncRegex = includeRegex != null ? includeRegex.trim() : (existing?.includeRegex ?? '');
+    final nextExcRegex = excludeRegex != null ? excludeRegex.trim() : (existing?.excludeRegex ?? '');
+    final nextNetScope = networkScope ?? existing?.networkScope ?? 'all';
+
     final updatedEntry = (existing ?? SubscriptionEntry(id: subId, url: cleanToken)).copyWith(
       url: cleanToken,
       name: (customName != null && customName.trim().isNotEmpty)
           ? customName.trim()
           : (existing != null && existing.name.isNotEmpty ? existing.name : desiredName),
       updatedAt: DateTime.now().millisecondsSinceEpoch,
-      networkScope: networkScope ?? existing?.networkScope ?? 'all',
+      networkScope: nextNetScope,
       selectedServerKeys: savedKeys,
+      excludedCountries: nextExCountries,
+      includeRegex: nextIncRegex,
+      excludeRegex: nextExcRegex,
+      fptnObfuscation: fptnObfuscation != null
+          ? fptnObfuscation.trim()
+          : (existing?.fptnObfuscation ?? ''),
+      fptnSni: fptnSni != null ? fptnSni.trim() : (existing?.fptnSni ?? ''),
+      fptnMtu: fptnMtu ?? existing?.fptnMtu ?? 0,
+      fptnNetwork: fptnNetwork != null
+          ? fptnNetwork.trim().toLowerCase()
+          : (existing?.fptnNetwork ?? ''),
     );
+
+    try {
+      if (filesDirPath.isNotEmpty) {
+        final cacheFile = File('$filesDirPath/subs/$subId.txt');
+        await cacheFile.parent.create(recursive: true);
+        final outboundsList = scopedFresh
+            .map((p) => p.toOutbound(tag: p.name, subscription: updatedEntry))
+            .toList();
+        await cacheFile.writeAsString(jsonEncode(outboundsList));
+      }
+    } catch (_) {}
+
+    final prevSubOutboundsJson = jsonEncode(
+      _settings.profiles
+          .where(belongsToThisFptnGroup)
+          .map((p) => p.toOutbound(tag: p.name, subscription: existing))
+          .toList(),
+    );
+    final nextSubOutboundsJson = jsonEncode(
+      scopedFresh
+          .map((p) => p.toOutbound(tag: p.name, subscription: updatedEntry))
+          .toList(),
+    );
+    final filtersChanged = existing != null &&
+        (nextNetScope != existing.networkScope ||
+            nextIncRegex != existing.includeRegex ||
+            nextExcRegex != existing.excludeRegex ||
+            jsonEncode(nextExCountries) != jsonEncode(existing.excludedCountries));
+    final nodesChanged = prevSubOutboundsJson != nextSubOutboundsJson || filtersChanged;
+
+    // Удаляем старые серверы этой FPTN-группы И старые разрозненные серверы FPTN
+    final otherProfiles = _settings.profiles
+        .where((p) => !belongsToThisFptnGroup(p))
+        .toList(growable: false);
+    final updatedProfiles = [...otherProfiles, ...scopedFresh];
 
     final List<SubscriptionEntry> updatedSubs;
     if (existing != null) {
@@ -1303,12 +1600,33 @@ class AppController extends ChangeNotifier {
       ),
     );
 
+    final affectedGroupIds = {
+      subId,
+      for (final s in updatedSubs)
+        if (s.isCombinedGroup && s.mergedSubscriptionIds.contains(subId)) s.id,
+    };
+    final fptnProfileIds = {for (final p in scopedFresh) p.id};
+    final usedInRouting = nextSelected == 'auto:all' ||
+        affectedGroupIds.any((gid) => nextSelected == 'auto:$gid') ||
+        fptnProfileIds.contains(nextSelected) ||
+        affectedGroupIds.any(
+          (gid) =>
+              _settings.serviceRoutes.values.contains('sub:$gid') ||
+              _settings.appRoutes.values.contains('sub:$gid') ||
+              _settings.ruleSets.any((r) => r.enabled && r.action == 'sub:$gid') ||
+              _settings.customRules.any((r) => r.enabled && r.action == 'sub:$gid'),
+        ) ||
+        _settings.serviceRoutes.values.any(
+          (v) => v.startsWith('profile:') && fptnProfileIds.contains(v.substring(8)),
+        ) ||
+        _settings.appRoutes.values.any(
+          (v) => v.startsWith('profile:') && fptnProfileIds.contains(v.substring(8)),
+        );
+
     if (_tunnel.status.isActive &&
         _settings.routingMode != RoutingMode.desync &&
         nodesChanged &&
-        (nextSelected == 'auto:all' ||
-            nextSelected == 'auto:$subId' ||
-            scopedFresh.any((p) => p.id == nextSelected))) {
+        usedInRouting) {
       await _restartActiveTunnel();
     }
     return scopedFresh.length;
@@ -1445,6 +1763,7 @@ class AppController extends ChangeNotifier {
 
   /// Добавляет подписку: ядро качает её само, с железными заголовками.
   Future<void> addSubscription(String url) async {
+    _lastDuplicateSubscriptionId = null;
     var clean = url.trim();
     final unwrapped = _unwrapSubscriptionDeepLink(clean);
     if (unwrapped != null && unwrapped.isNotEmpty) {
@@ -1463,6 +1782,7 @@ class AppController extends ChangeNotifier {
     if (existing.isNotEmpty) {
       // Подписка уже существует: принудительно обновляем её серверы
       _lastError = '';
+      _lastDuplicateSubscriptionId = existing.first.id;
       await fetchSubscription(existing.first.id);
       return;
     }
@@ -2350,13 +2670,21 @@ class AppController extends ChangeNotifier {
     String? existingId,
     required String name,
     required List<String> memberIds,
+    List<String> selectedProfileIds = const [],
     String networkScope = 'all',
     List<String> excludedCountries = const [],
     List<String> excludedProtocols = const [],
     String includeRegex = '',
     String excludeRegex = '',
+    bool independentFilters = true,
+    bool selectAfterCreate = false,
   }) async {
     final cleanMembers = memberIds
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    final cleanProfileIds = selectedProfileIds
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toSet()
@@ -2367,7 +2695,7 @@ class AppController extends ChangeNotifier {
     final cleanScope = (networkScope == 'wifi' || networkScope == 'cellular')
         ? networkScope
         : 'all';
-    final cleanName = name.trim().isNotEmpty ? name.trim() : 'Объединённая группа';
+    final cleanName = name.trim().isNotEmpty ? name.trim() : 'Группа серверов';
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final prev = _settings.subscriptions.where((s) => s.id == id).firstOrNull;
     final entry = (prev ?? SubscriptionEntry(id: id, url: 'group://$id')).copyWith(
@@ -2376,10 +2704,12 @@ class AppController extends ChangeNotifier {
       updatedAt: nowMs,
       networkScope: cleanScope,
       mergedSubscriptionIds: cleanMembers,
+      selectedProfileIds: cleanProfileIds,
       excludedCountries: excludedCountries,
       excludedProtocols: excludedProtocols,
       includeRegex: includeRegex.trim(),
       excludeRegex: excludeRegex.trim(),
+      independentFilters: independentFilters,
     );
     final List<SubscriptionEntry> updatedSubs;
     if (prev != null) {
@@ -2390,16 +2720,25 @@ class AppController extends ChangeNotifier {
     } else {
       updatedSubs = [entry, ..._settings.subscriptions];
     }
-    final nextSelected = prev == null ? 'auto:$id' : _settings.selectedProfileId;
+    final nextSelected =
+        (prev == null && selectAfterCreate) ? 'auto:$id' : _settings.selectedProfileId;
     await _update(
       _settings.copyWith(
         subscriptions: updatedSubs,
         selectedProfileId: nextSelected,
       ),
     );
+    final groupUsedInRouting = nextSelected == 'auto:$id' ||
+        nextSelected == 'auto:all' ||
+        _settings.wifiProfileId == 'auto:$id' ||
+        _settings.cellularProfileId == 'auto:$id' ||
+        _settings.serviceRoutes.values.contains('sub:$id') ||
+        _settings.appRoutes.values.contains('sub:$id') ||
+        _settings.ruleSets.any((r) => r.enabled && r.action == 'sub:$id') ||
+        _settings.customRules.any((r) => r.enabled && r.action == 'sub:$id');
     if (_tunnel.status.isActive &&
         _settings.routingMode != RoutingMode.desync &&
-        nextSelected.startsWith('auto:')) {
+        groupUsedInRouting) {
       await _restartActiveTunnel();
     }
     return entry;
@@ -2417,6 +2756,12 @@ class AppController extends ChangeNotifier {
         } catch (_) {}
       }
     }
+    final removedProfileIds = isGroup
+        ? const <String>{}
+        : _settings.profiles
+            .where((p) => p.subscriptionId == id)
+            .map((p) => p.id)
+            .toSet();
     final remainingProfiles = isGroup
         ? _settings.profiles
         : _settings.profiles
@@ -2424,13 +2769,25 @@ class AppController extends ChangeNotifier {
             .toList(growable: false);
     final remainingSubs = _settings.subscriptions
         .where((sub) => sub.id != id)
-        .map((sub) => sub.isCombinedGroup && sub.mergedSubscriptionIds.contains(id)
-            ? sub.copyWith(
-                mergedSubscriptionIds: sub.mergedSubscriptionIds
-                    .where((m) => m != id)
-                    .toList(growable: false),
-              )
-            : sub)
+        .map((sub) {
+          if (!sub.isCombinedGroup) return sub;
+          final nextMerged = sub.mergedSubscriptionIds
+              .where((m) => m != id)
+              .toList(growable: false);
+          final nextSelectedIds = removedProfileIds.isEmpty
+              ? sub.selectedProfileIds
+              : sub.selectedProfileIds
+                  .where((pid) => !removedProfileIds.contains(pid))
+                  .toList(growable: false);
+          if (nextMerged.length == sub.mergedSubscriptionIds.length &&
+              nextSelectedIds.length == sub.selectedProfileIds.length) {
+            return sub;
+          }
+          return sub.copyWith(
+            mergedSubscriptionIds: nextMerged,
+            selectedProfileIds: nextSelectedIds,
+          );
+        })
         .toList(growable: false);
     final currentSel = _settings.selectedProfileId;
     final keepSel = (currentSel == 'auto:all') ||
@@ -2446,6 +2803,8 @@ class AppController extends ChangeNotifier {
       subscriptions: remainingSubs,
       profiles: remainingProfiles,
       selectedProfileId: nextSelected,
+      wifiProfileId: _settings.wifiProfileId == 'auto:$id' ? '' : null,
+      cellularProfileId: _settings.cellularProfileId == 'auto:$id' ? '' : null,
     ));
   }
 
@@ -2657,7 +3016,7 @@ class AppController extends ChangeNotifier {
     }
     await _update(_settings.copyWith(serviceRoutes: routes));
     if (outbound.isNotEmpty && outbound != 'off') {
-      await ensureRequiredListsDownloaded();
+      await ensureRequiredListsDownloaded(restartOnNew: false);
     }
     if (_tunnel.status.isActive) {
       await _restartActiveTunnel();
@@ -2852,6 +3211,11 @@ class AppController extends ChangeNotifier {
     if (_tunnel.status.isBusy) return;
 
     if (_tunnel.status.isActive || _tunnel.isPausedByWifi) {
+      _tunnelStartEpoch++;
+      _lastConnectedAt = null;
+      _consecutiveWatchdogFails = 0;
+      _activeConfigTrsIds = const {};
+      _clearPendingListRestart();
       _tunnel = _tunnel.copyWith(
         status: VpnStatus.disconnecting,
         pausedWifiSsid: '',
@@ -2890,6 +3254,10 @@ class AppController extends ChangeNotifier {
       return;
     }
 
+    _tunnelStartEpoch++;
+    _lastConnectedAt = null;
+    _consecutiveWatchdogFails = 0;
+    _clearPendingListRestart();
     _lastTunnelNetType = _lastNetType;
     final currentServer = _settings.routingMode == RoutingMode.desync
         ? 'Режим Десинхронизации (Desync)'
@@ -2905,11 +3273,14 @@ class AppController extends ChangeNotifier {
     unawaited(syncUidPackagesToCore());
     unawaited(_pushLiveNetworkStateToCore(force: true));
 
+    final encodedConfig = config.encode(
+      suppressFakeIp: _upstreamFakeIpDetected,
+      adBlockEnabled: _settings.adBlockEnabled,
+    );
+    _activeConfigTrsIds = _extractLocalTrsTags(encodedConfig);
+
     final error = await bridge.start(
-      config.encode(
-        suppressFakeIp: _upstreamFakeIpDetected,
-        adBlockEnabled: _settings.adBlockEnabled,
-      ),
+      encodedConfig,
       allowedApps: _allowedApps,
       disallowedApps: _disallowedApps,
       serverName: currentServer,
@@ -2917,6 +3288,10 @@ class AppController extends ChangeNotifier {
       proxyOnly: _settings.proxyOnly,
     );
     if (error != null) {
+      _activeConfigTrsIds = const {};
+      _lastConnectedAt = null;
+      _tunnelStartEpoch++;
+      _clearPendingListRestart();
       _tunnel = _tunnel.copyWith(
         status: VpnStatus.failed,
         error: error,
@@ -2927,9 +3302,9 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    // Дальше состояние придёт от нативного слоя: ядро сообщает «connected»
+    // Дальше состояние придёт от нативного слоя: ядро сообщает "connected"
     // только когда оно действительно поднялось. Пока этого не случилось,
-    // интерфейс остаётся в состоянии «подключение».
+    // интерфейс остаётся в состоянии подключения.
     _tunnel = _tunnel.copyWith(serverName: currentServer.isNotEmpty ? currentServer : config.profile.name);
     notifyListeners();
     unawaited(ensureRequiredListsDownloaded());
@@ -2941,9 +3316,17 @@ class AppController extends ChangeNotifier {
         ? 'Режим Десинхронизации (Desync)'
         : (selectedProfile?.name ?? '');
     if (state.status == VpnStatus.connected) {
+      final isNewConnection = _tunnel.status != VpnStatus.connected;
+      if (isNewConnection || _lastConnectedAt == null) {
+        _lastConnectedAt = _now();
+        _consecutiveWatchdogFails = 0;
+      }
+      if (_lastTunnelNetType.isEmpty && _lastNetType.isNotEmpty) {
+        _lastTunnelNetType = _lastNetType;
+      }
       _tunnel = state.copyWith(
         serverName: server,
-        startedAt: _tunnel.startedAt ?? DateTime.now(),
+        startedAt: _tunnel.startedAt ?? _now(),
       );
       unawaited(_pollTrafficOnce());
       if (_trafficTimer != null) {
@@ -2953,9 +3336,18 @@ class AppController extends ChangeNotifier {
       unawaited(_pushLiveNetworkStateToCore(force: true));
       unawaited(syncUidPackagesToCore());
       unawaited(refreshExitGeo());
+      _maybeTriggerDeferredListRestart();
     } else {
-      if (!state.status.isActive) {
+      if (!state.status.isActive && !state.status.isBusy) {
         _closeTrafficWs();
+        if (_activeRestartFuture == null) {
+          _lastConnectedAt = null;
+          _consecutiveWatchdogFails = 0;
+          _activeConfigTrsIds = const {};
+          _clearPendingListRestart();
+          _tunnelStartEpoch++;
+          _lastTunnelNetType = '';
+        }
         _exitIp = '';
         _exitCountry = '';
         _exitCity = '';
@@ -2964,12 +3356,13 @@ class AppController extends ChangeNotifier {
         _urlTestPing = null;
         _activeBalancerWinner = null;
         _nodeTelemetry.clear();
-        _lastTunnelNetType = '';
         _clashMode = switch (_settings.routingMode) {
           RoutingMode.global => 'global',
           RoutingMode.bypass => 'direct',
           RoutingMode.rules || RoutingMode.desync => 'rule',
         };
+      } else if (!state.status.isActive) {
+        _closeTrafficWs();
       }
       _tunnel = _withServer(state);
     }
@@ -3723,6 +4116,13 @@ class AppController extends ChangeNotifier {
     if (_testingUrlPing || _pingingAll || _reconnectingFailover) return;
     if (!_tunnel.status.isActive || _settings.routingMode == RoutingMode.desync) return;
 
+    final connectedAt = _lastConnectedAt;
+    if (connectedAt == null ||
+        _now().difference(connectedAt) < failoverGracePeriod) {
+      _consecutiveWatchdogFails = 0;
+      return;
+    }
+
     final ms = await testUrlPing();
     if (ms >= 0) {
       _consecutiveWatchdogFails = 0;
@@ -3730,7 +4130,21 @@ class AppController extends ChangeNotifier {
     }
 
     _consecutiveWatchdogFails++;
-    if (!immediate && _consecutiveWatchdogFails < 2) {
+    if (immediate && _consecutiveWatchdogFails < 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (!_tunnel.status.isActive ||
+          _settings.routingMode == RoutingMode.desync ||
+          _reconnectingFailover) {
+        return;
+      }
+      final confirmMs = await testUrlPing();
+      if (confirmMs >= 0) {
+        _consecutiveWatchdogFails = 0;
+        return;
+      }
+      _consecutiveWatchdogFails++;
+    }
+    if (_consecutiveWatchdogFails < 2) {
       return;
     }
     _consecutiveWatchdogFails = 0;
@@ -4006,6 +4420,21 @@ class AppController extends ChangeNotifier {
   /// Сначала прогревает поток через локальный прокси, затем замеряет чистый 1-RTT отклик.
   Future<int> testUrlPing() async {
     if (_testingUrlPing) return _urlTestPing ?? -1;
+    if (urlPingProbeOverride != null) {
+      _testingUrlPing = true;
+      notifyListeners();
+      var result = -1;
+      try {
+        result = await urlPingProbeOverride!();
+      } catch (_) {
+        result = -1;
+      } finally {
+        _urlTestPing = result;
+        _testingUrlPing = false;
+        notifyListeners();
+      }
+      return result;
+    }
     _testingUrlPing = true;
     notifyListeners();
     var result = -1;
@@ -5606,9 +6035,14 @@ class AppController extends ChangeNotifier {
   /// воркеров (освободившийся слот сразу берёт следующий сервер) с коалесценцией UI.
   Future<void> pingAllProfiles({String? subscriptionId}) async {
     if (_pingingAll) return;
+    final sub = subscriptionId == null
+        ? null
+        : _settings.subscriptions.where((s) => s.id == subscriptionId).firstOrNull;
     final targets = subscriptionId == null
         ? _settings.visibleProfiles
-        : _settings.profilesForSubscription(subscriptionId);
+        : (sub != null
+            ? effectiveProfilesForSubscription(sub)
+            : _settings.profilesForSubscription(subscriptionId));
     if (targets.isEmpty) return;
 
     _pingingAll = true;
@@ -6974,7 +7408,10 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _pingCoalesceTimer?.cancel();
+    _deferredListRestartTimer?.cancel();
+    _deferredListRestartTimer = null;
     stopTrafficPolling();
     themeModeNotifier.dispose();
     trafficRevision.dispose();

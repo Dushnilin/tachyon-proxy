@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import app.tachyon.tachyon_proxy.MainActivity
 import app.tachyon.tachyon_proxy.R
@@ -27,6 +28,8 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * VPN-сервис: держит TUN-интерфейс и запускает в нём ядро `tachyon-core`.
@@ -75,6 +78,11 @@ class TachyonVpnService : VpnService() {
 
     private val restarting = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
+    private val startGeneration = AtomicLong(0L)
+    private val pendingStartCount = AtomicInteger(0)
+
+    @Volatile
+    private var starting = false
 
     @Volatile
     private var running = false
@@ -90,6 +98,13 @@ class TachyonVpnService : VpnService() {
     /** Если пользователь нажал «Включить принудительно» в домашней сети, игнорируем авто-паузу для этого SSID до отключения от него. */
     @Volatile
     private var forceOverrideWifiSsid: String = ""
+
+    /** Ожидание определения SSID при ручном запуске на уже подключённом Wi-Fi. */
+    @Volatile
+    private var forceOverridePendingSsid = false
+
+    @Volatile
+    private var forceOverridePendingDeadlineMs = 0L
 
     /** Смахнутое пользователем уведомление не показывается повторно до переподключения или смены сервера. */
     @Volatile
@@ -110,8 +125,12 @@ class TachyonVpnService : VpnService() {
         createNotificationChannel()
         WifiSsidHelper.ensureRegistered(applicationContext)
         WifiSsidHelper.setOnWifiEventListener {
-            if (watcherActive || running || pausedByWifi) {
-                lifecycleExecutor.execute { runCatching { evaluateHomeWifiState() } }
+            if (starting || watcherActive || running || pausedByWifi) {
+                lifecycleExecutor.execute {
+                    if (watcherActive || running || pausedByWifi) {
+                        runCatching { evaluateHomeWifiState() }
+                    }
+                }
             }
         }
     }
@@ -119,17 +138,33 @@ class TachyonVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                val stopGen = startGeneration.incrementAndGet()
+                pendingStartCount.set(0)
+                starting = false
                 stopRequested.set(true)
                 running = false
                 forceOverrideWifiSsid = ""
+                forceOverridePendingSsid = false
+                forceOverridePendingDeadlineMs = 0L
                 pausedByWifi = false
                 notificationDismissed = false
                 stopWifiWatcher()
                 stopNetworkWatcher()
                 TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
                 lifecycleExecutor.execute {
-                    stopTunnel()
-                    stopSelf()
+                    if (startGeneration.get() == stopGen) {
+                        stopTunnel()
+                        if (startGeneration.get() == stopGen &&
+                            pendingStartCount.get() == 0 &&
+                            !starting &&
+                            !running &&
+                            !pausedByWifi
+                        ) {
+                            stopSelf()
+                        }
+                    } else {
+                        stopCoreAndTunOnly()
+                    }
                 }
                 return START_NOT_STICKY
             }
@@ -143,8 +178,12 @@ class TachyonVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_RECHECK_WIFI -> {
-                if (watcherActive || running || pausedByWifi) {
-                    lifecycleExecutor.execute { runCatching { evaluateHomeWifiState() } }
+                if (starting || watcherActive || running || pausedByWifi) {
+                    lifecycleExecutor.execute {
+                        if (watcherActive || running || pausedByWifi) {
+                            runCatching { evaluateHomeWifiState() }
+                        }
+                    }
                     return START_STICKY
                 } else {
                     stopSelf()
@@ -156,14 +195,35 @@ class TachyonVpnService : VpnService() {
                 notificationDismissed = false
                 val ssid = WifiSsidHelper.getCurrentWifiSsid(this)
                     .ifEmpty { TunnelStateHolder.pausedByWifiSsid }
-                forceOverrideWifiSsid = ssid
+                if (ssid.isNotEmpty()) {
+                    forceOverrideWifiSsid = ssid
+                    forceOverridePendingSsid = false
+                    forceOverridePendingDeadlineMs = 0L
+                } else if (WifiSsidHelper.isWifiConnected(this)) {
+                    forceOverrideWifiSsid = ""
+                    forceOverridePendingSsid = true
+                    forceOverridePendingDeadlineMs = SystemClock.elapsedRealtime() + 15_000L
+                }
                 if (pausedByWifi) {
-                    lifecycleExecutor.execute { resumeFromHomeWifi() }
+                    val resumeGen = startGeneration.incrementAndGet()
+                    pendingStartCount.incrementAndGet()
+                    starting = true
+                    lifecycleExecutor.execute {
+                        try {
+                            if (startGeneration.get() == resumeGen && pausedByWifi && !stopRequested.get()) {
+                                resumeFromHomeWifi(resumeGen)
+                            }
+                        } finally {
+                            if (pendingStartCount.decrementAndGet() <= 0) {
+                                pendingStartCount.set(0)
+                                starting = false
+                            }
+                        }
+                    }
                 }
                 return START_STICKY
             }
             else -> {
-                stopRequested.set(false)
                 var config = intent?.getStringExtra(EXTRA_CONFIG)
                 var allowedPackages =
                     intent?.getStringArrayListExtra(EXTRA_ALLOWED_PACKAGES).orEmpty()
@@ -201,6 +261,15 @@ class TachyonVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                val wasActiveOrStarting = running || starting || coreThread?.isAlive == true
+                val myGen = startGeneration.incrementAndGet()
+                pendingStartCount.incrementAndGet()
+                starting = true
+                if (wasActiveOrStarting) {
+                    // Просим предыдущий экземпляр остановиться; reset stopRequested выполним после этого на lifecycleExecutor.
+                    stopRequested.set(true)
+                }
+
                 val resolvedConfig = config!!
                 val resolvedAllowed = allowedPackages
                 val resolvedDisallowed = disallowedPackages
@@ -213,12 +282,7 @@ class TachyonVpnService : VpnService() {
                     notificationDismissed = false
                 }
 
-                currentConfig = resolvedConfig
                 currentServerName = resolvedServerName
-                currentAllowedPackages = resolvedAllowed
-                currentDisallowedPackages = resolvedDisallowed
-                currentMtu = resolvedMtu
-                currentProxyOnly = resolvedProxyOnly
 
                 // Сразу переводим сервис в foreground при первом старте или при смене сервера.
                 if (!foregroundStarted || !notificationDismissed) {
@@ -226,37 +290,32 @@ class TachyonVpnService : VpnService() {
                 }
 
                 lifecycleExecutor.execute {
-                    saveSessionToDisk(
-                        resolvedConfig,
-                        resolvedAllowed,
-                        resolvedDisallowed,
-                        resolvedServerName,
-                        resolvedMtu,
-                        resolvedProxyOnly,
-                    )
+                    try {
+                        if (startGeneration.get() != myGen) {
+                            return@execute
+                        }
+                        if (running ||
+                            coreThread?.isAlive == true ||
+                            tunDescriptor != null ||
+                            protectThread != null
+                        ) {
+                            stopCoreAndTunOnly()
+                        }
+                        if (startGeneration.get() != myGen) {
+                            return@execute
+                        }
+                        // Сбрасываем stopRequested только ПОСЛЕ остановки предыдущего экземпляра,
+                        // чтобы устаревший флаг остановки никогда не прервал новый запуск.
+                        stopRequested.set(false)
 
-                    val currentSsid = WifiSsidHelper.getCurrentWifiSsid(this)
-                    if (forceStart && currentSsid.isNotEmpty()) {
-                        forceOverrideWifiSsid = currentSsid
-                    }
+                        currentConfig = resolvedConfig
+                        currentServerName = resolvedServerName
+                        currentAllowedPackages = resolvedAllowed
+                        currentDisallowedPackages = resolvedDisallowed
+                        currentMtu = resolvedMtu
+                        currentProxyOnly = resolvedProxyOnly
 
-                    val (homeWifiMode, trustedSsids) = WifiSsidHelper.readHomeWifiConfig(filesDir)
-                    val shouldPauseNow = homeWifiMode &&
-                        currentSsid.isNotEmpty() &&
-                        WifiSsidHelper.matchesTrustedWifi(currentSsid, trustedSsids) &&
-                        !currentSsid.equals(forceOverrideWifiSsid, ignoreCase = true)
-
-                    if (running) {
-                        stopCoreAndTunOnly()
-                    }
-
-                    if (shouldPauseNow) {
-                        enterHomeWifiPause(currentSsid)
-                        startWifiWatcher()
-                    } else {
-                        pausedByWifi = false
-                        TunnelStateHolder.pausedByWifiSsid = ""
-                        startTunnel(
+                        saveSessionToDisk(
                             resolvedConfig,
                             resolvedAllowed,
                             resolvedDisallowed,
@@ -264,7 +323,55 @@ class TachyonVpnService : VpnService() {
                             resolvedMtu,
                             resolvedProxyOnly,
                         )
-                        startWifiWatcher()
+
+                        val currentSsid = WifiSsidHelper.getCurrentWifiSsid(this)
+                        if (forceStart) {
+                            if (currentSsid.isNotEmpty()) {
+                                forceOverrideWifiSsid = currentSsid
+                                forceOverridePendingSsid = false
+                                forceOverridePendingDeadlineMs = 0L
+                            } else if (WifiSsidHelper.isWifiConnected(this)) {
+                                forceOverrideWifiSsid = ""
+                                forceOverridePendingSsid = true
+                                forceOverridePendingDeadlineMs = SystemClock.elapsedRealtime() + 15_000L
+                            } else {
+                                forceOverrideWifiSsid = ""
+                                forceOverridePendingSsid = false
+                                forceOverridePendingDeadlineMs = 0L
+                            }
+                        }
+
+                        val (homeWifiMode, trustedSsids) = WifiSsidHelper.readHomeWifiConfig(filesDir)
+                        val shouldPauseNow = !forceStart &&
+                            homeWifiMode &&
+                            currentSsid.isNotEmpty() &&
+                            WifiSsidHelper.matchesTrustedWifi(currentSsid, trustedSsids) &&
+                            !currentSsid.equals(forceOverrideWifiSsid, ignoreCase = true)
+
+                        if (shouldPauseNow) {
+                            enterHomeWifiPause(currentSsid)
+                            startWifiWatcher()
+                        } else {
+                            pausedByWifi = false
+                            TunnelStateHolder.pausedByWifiSsid = ""
+                            val started = startTunnel(
+                                resolvedConfig,
+                                resolvedAllowed,
+                                resolvedDisallowed,
+                                resolvedServerName,
+                                resolvedMtu,
+                                resolvedProxyOnly,
+                                myGen,
+                            )
+                            if (started) {
+                                startWifiWatcher()
+                            }
+                        }
+                    } finally {
+                        if (pendingStartCount.decrementAndGet() <= 0) {
+                            pendingStartCount.set(0)
+                            starting = false
+                        }
                     }
                 }
             }
@@ -341,8 +448,12 @@ class TachyonVpnService : VpnService() {
      */
     private fun enterHomeWifiPause(ssid: String) {
         stopCoreAndTunOnly()
+        if (pendingStartCount.get() <= 0) {
+            starting = false
+        }
         pausedByWifi = true
         notificationDismissed = false
+        Log.i(TAG, "Домашний Wi-Fi '$ssid': маршрутизация на паузе (paused_wifi)")
         TunnelStateHolder.serverName = currentServerName
         TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = ssid)
         startVpnForeground(buildHomeWifiStandbyNotification(ssid))
@@ -352,20 +463,23 @@ class TachyonVpnService : VpnService() {
     /**
      * Автоматически поднимает туннель после выхода из доверенной домашней Wi-Fi сети.
      */
-    private fun resumeFromHomeWifi() {
+    private fun resumeFromHomeWifi(gen: Long = startGeneration.get()) {
         val cfg = currentConfig ?: return
         pausedByWifi = false
         notificationDismissed = false
         TunnelStateHolder.pausedByWifiSsid = ""
-        startTunnel(
+        val started = startTunnel(
             cfg,
             currentAllowedPackages,
             currentDisallowedPackages,
             currentServerName,
             currentMtu,
             currentProxyOnly,
+            gen,
         )
-        startWifiWatcher()
+        if (started) {
+            startWifiWatcher()
+        }
     }
 
     /**
@@ -419,9 +533,22 @@ class TachyonVpnService : VpnService() {
 
     @Synchronized
     private fun evaluateHomeWifiState() {
+        if (starting) return
         if (!watcherActive && !running && !pausedByWifi) return
         val (homeWifiMode, trustedSsids) = WifiSsidHelper.readHomeWifiConfig(filesDir)
         val currentSsid = WifiSsidHelper.getCurrentWifiSsid(this)
+
+        if (forceOverridePendingSsid) {
+            val now = SystemClock.elapsedRealtime()
+            if (currentSsid.isNotEmpty()) {
+                forceOverrideWifiSsid = currentSsid
+                forceOverridePendingSsid = false
+                forceOverridePendingDeadlineMs = 0L
+            } else if (!WifiSsidHelper.isWifiConnected(this) || now > forceOverridePendingDeadlineMs) {
+                forceOverridePendingSsid = false
+                forceOverridePendingDeadlineMs = 0L
+            }
+        }
 
         if (forceOverrideWifiSsid.isNotEmpty() &&
             !currentSsid.equals(forceOverrideWifiSsid, ignoreCase = true)
@@ -436,7 +563,7 @@ class TachyonVpnService : VpnService() {
 
         if (shouldPause) {
             if (running || !pausedByWifi) {
-                Log.i(TAG, "Домашний Wi-Fi '$currentSsid' обнаружен — ставим маршрутизацию на авто-паузу")
+                Log.i(TAG, "Домашний Wi-Fi '$currentSsid' обнаружен: ставим маршрутизацию на авто-паузу")
                 enterHomeWifiPause(currentSsid)
             } else if (pausedByWifi && TunnelStateHolder.pausedByWifiSsid != currentSsid) {
                 TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = currentSsid)
@@ -446,7 +573,7 @@ class TachyonVpnService : VpnService() {
                 }
             }
         } else if (pausedByWifi) {
-            Log.i(TAG, "Выход из домашнего Wi-Fi — автоматически включаем маршрутизацию")
+            Log.i(TAG, "Выход из домашнего Wi-Fi: автоматически включаем маршрутизацию")
             resumeFromHomeWifi()
         }
 
@@ -471,72 +598,78 @@ class TachyonVpnService : VpnService() {
         serverName: String = "",
         mtu: Int = MTU,
         proxyOnly: Boolean = false,
-    ) {
-        if (running || stopRequested.get()) return
+        gen: Long = startGeneration.get(),
+    ): Boolean {
+        starting = true
+        try {
+            if (running || stopRequested.get() || startGeneration.get() != gen) return false
 
-        currentServerName = serverName
-        TunnelStateHolder.serverName = serverName
-        TunnelStateHolder.update(TunnelStateHolder.State.Starting, null, pausedWifi = "")
-        runCatching { TachyonAppWidget.updateAll(this) }
-
-        saveSessionToDisk(config, allowedPackages, disallowedPackages, serverName, mtu, proxyOnly)
-
-        // Уведомление поднимается при первом запуске или если пользователь его не смахнул.
-        if (!foregroundStarted || !notificationDismissed) {
-            startVpnForeground(buildNotification())
-        }
-        currentConfig = config
-
-        if (!TachyonCore.isAvailable && !TachyonCore.ensureInitialized(applicationContext)) {
-            val loadErr = TachyonCore.loadError ?: "ядро недоступно"
-            Log.e(TAG, loadErr)
-            TunnelStateHolder.update(TunnelStateHolder.State.Failed, loadErr, pausedWifi = "")
+            currentServerName = serverName
+            TunnelStateHolder.serverName = serverName
+            TunnelStateHolder.update(TunnelStateHolder.State.Starting, null, pausedWifi = "")
             runCatching { TachyonAppWidget.updateAll(this) }
-            stopVpnForeground()
-            stopSelf()
-            return
-        }
 
-        val coreTunFd: Int
-        val activeProtectPath: String
+            saveSessionToDisk(config, allowedPackages, disallowedPackages, serverName, mtu, proxyOnly)
 
-        if (proxyOnly) {
-            coreTunFd = -1
-            activeProtectPath = ""
-        } else {
-            val builder = Builder()
-                .setMtu(mtu.coerceIn(1280, 9000))
-                .addAddress(TUN_ADDRESS, TUN_PREFIX)
-                .addDnsServer(DNS_SERVER)
+            // Уведомление поднимается при первом запуске или если пользователь его не смахнул.
+            if (!foregroundStarted || !notificationDismissed) {
+                startVpnForeground(buildNotification())
+            }
+            currentConfig = config
 
-            var allowLan = false
-            var hasIpv6 = false
-            runCatching {
-                val root = JSONObject(config)
-                val inbounds = root.optJSONArray("inbounds")
-                if (inbounds != null) {
-                    for (i in 0 until inbounds.length()) {
-                        val inb = inbounds.optJSONObject(i) ?: continue
-                        val inbType = inb.optString("type")
-                        if (inbType == "mixed" || inbType == "http" || inbType == "socks") {
-                            val listen = inb.optString("listen").trim()
-                            if (listen == "0.0.0.0" || listen == "::") {
-                                allowLan = true
+            if (!TachyonCore.isAvailable && !TachyonCore.ensureInitialized(applicationContext)) {
+                val loadErr = TachyonCore.loadError ?: "ядро недоступно"
+                Log.e(TAG, loadErr)
+                if (startGeneration.get() == gen) {
+                    TunnelStateHolder.update(TunnelStateHolder.State.Failed, loadErr, pausedWifi = "")
+                    runCatching { TachyonAppWidget.updateAll(this) }
+                    stopVpnForeground()
+                    stopSelf()
+                }
+                return false
+            }
+
+            val coreTunFd: Int
+            val activeProtectPath: String
+
+            if (proxyOnly) {
+                coreTunFd = -1
+                activeProtectPath = ""
+            } else {
+                val builder = Builder()
+                    .setMtu(mtu.coerceIn(1280, 9000))
+                    .addAddress(TUN_ADDRESS, TUN_PREFIX)
+                    .addDnsServer(DNS_SERVER)
+
+                var allowLan = false
+                var hasIpv6 = false
+                runCatching {
+                    val root = JSONObject(config)
+                    val inbounds = root.optJSONArray("inbounds")
+                    if (inbounds != null) {
+                        for (i in 0 until inbounds.length()) {
+                            val inb = inbounds.optJSONObject(i) ?: continue
+                            val inbType = inb.optString("type")
+                            if (inbType == "mixed" || inbType == "http" || inbType == "socks") {
+                                val listen = inb.optString("listen").trim()
+                                if (listen == "0.0.0.0" || listen == "::") {
+                                    allowLan = true
+                                }
+                                continue
                             }
-                            continue
-                        }
-                        if (inbType == "tun") {
-                            val addrs = inb.optJSONArray("address")
-                            if (addrs != null) {
-                                for (j in 0 until addrs.length()) {
-                                    val cidr = addrs.optString(j)
-                                    val slash = cidr.indexOf('/')
-                                    if (slash > 0 && cidr.contains(':')) {
-                                        val ip6 = cidr.substring(0, slash)
-                                        val prefix6 = cidr.substring(slash + 1).toIntOrNull()
-                                        if (ip6.isNotEmpty() && prefix6 != null && prefix6 in 1..128) {
-                                            builder.addAddress(ip6, prefix6)
-                                            hasIpv6 = true
+                            if (inbType == "tun") {
+                                val addrs = inb.optJSONArray("address")
+                                if (addrs != null) {
+                                    for (j in 0 until addrs.length()) {
+                                        val cidr = addrs.optString(j)
+                                        val slash = cidr.indexOf('/')
+                                        if (slash > 0 && cidr.contains(':')) {
+                                            val ip6 = cidr.substring(0, slash)
+                                            val prefix6 = cidr.substring(slash + 1).toIntOrNull()
+                                            if (ip6.isNotEmpty() && prefix6 != null && prefix6 in 1..128) {
+                                                builder.addAddress(ip6, prefix6)
+                                                hasIpv6 = true
+                                            }
                                         }
                                     }
                                 }
@@ -544,222 +677,249 @@ class TachyonVpnService : VpnService() {
                         }
                     }
                 }
-            }
 
-            if (allowLan) {
-                runCatching { builder.allowBypass() }
-                val excludedLanCidrs = collectLanExcludedCidrs()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    builder.addRoute("0.0.0.0", 0)
-                    for ((exIp, exPrefix) in excludedLanCidrs) {
-                        runCatching {
-                            builder.excludeRoute(IpPrefix(InetAddress.getByName(exIp), exPrefix))
-                        }.onFailure {
-                            Log.w(TAG, "excludeRoute($exIp/$exPrefix) не применился", it)
+                if (allowLan) {
+                    runCatching { builder.allowBypass() }
+                    val excludedLanCidrs = collectLanExcludedCidrs()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        builder.addRoute("0.0.0.0", 0)
+                        for ((exIp, exPrefix) in excludedLanCidrs) {
+                            runCatching {
+                                builder.excludeRoute(IpPrefix(InetAddress.getByName(exIp), exPrefix))
+                            }.onFailure {
+                                Log.w(TAG, "excludeRoute($exIp/$exPrefix) не применился", it)
+                            }
+                        }
+                    } else {
+                        for ((routeIp, routePrefix) in subtractIpv4Cidrs(excludedLanCidrs)) {
+                            builder.addRoute(routeIp, routePrefix)
+                        }
+                    }
+                    if (hasIpv6) {
+                        builder.addRoute("::", 0)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7)) }
+                            runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) }
                         }
                     }
                 } else {
-                    for ((routeIp, routePrefix) in subtractIpv4Cidrs(excludedLanCidrs)) {
-                        builder.addRoute(routeIp, routePrefix)
+                    builder.addRoute("0.0.0.0", 0)
+                    if (hasIpv6) {
+                        builder.addRoute("::", 0)
                     }
                 }
-                if (hasIpv6) {
-                    builder.addRoute("::", 0)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7)) }
-                        runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setMetered(false)
+                }
+
+                val cm = getSystemService(ConnectivityManager::class.java)
+                val physNet = if (cm != null) resolvePhysicalNetwork(cm) else null
+                if (physNet != null) {
+                    underlyingNetwork = physNet
+                    activeNetworkHandle = physNet.networkHandle
+                    runCatching { builder.setUnderlyingNetworks(arrayOf(physNet)) }
+                }
+
+                if (allowedPackages.isNotEmpty()) {
+                    allowedPackages.filter { it != packageName }.forEach { name ->
+                        runCatching { builder.addAllowedApplication(name) }
+                            .onFailure { Log.w(TAG, "не удалось разрешить пакет $name", it) }
+                    }
+                } else {
+                    runCatching { builder.addDisallowedApplication(packageName) }
+                    disallowedPackages.forEach { name ->
+                        runCatching { builder.addDisallowedApplication(name) }
+                            .onFailure { Log.w(TAG, "не удалось исключить пакет $name", it) }
                     }
                 }
-            } else {
-                builder.addRoute("0.0.0.0", 0)
-                if (hasIpv6) {
-                    builder.addRoute("::", 0)
+
+                val descriptor = runCatching { builder.establish() }.getOrNull()
+                if (descriptor == null) {
+                    Log.e(TAG, "establish() не выдал дескриптор TUN")
+                    if (startGeneration.get() == gen) {
+                        TunnelStateHolder.update(
+                            TunnelStateHolder.State.Failed,
+                            "система не выдала интерфейс VPN",
+                            pausedWifi = "",
+                        )
+                        runCatching { TachyonAppWidget.updateAll(this) }
+                        stopVpnForeground()
+                        stopSelf()
+                    }
+                    return false
                 }
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                builder.setMetered(false)
-            }
-
-            val cm = getSystemService(ConnectivityManager::class.java)
-            val physNet = if (cm != null) resolvePhysicalNetwork(cm) else null
-            if (physNet != null) {
-                underlyingNetwork = physNet
-                activeNetworkHandle = physNet.networkHandle
-                runCatching { builder.setUnderlyingNetworks(arrayOf(physNet)) }
-            }
-
-            if (allowedPackages.isNotEmpty()) {
-                allowedPackages.filter { it != packageName }.forEach { name ->
-                    runCatching { builder.addAllowedApplication(name) }
-                        .onFailure { Log.w(TAG, "не удалось разрешить пакет $name", it) }
+                if (stopRequested.get() || startGeneration.get() != gen) {
+                    runCatching { descriptor.close() }
+                    closeTun()
+                    if (startGeneration.get() == gen) {
+                        stopVpnForeground()
+                        stopSelf()
+                    }
+                    return false
                 }
-            } else {
-                runCatching { builder.addDisallowedApplication(packageName) }
-                disallowedPackages.forEach { name ->
-                    runCatching { builder.addDisallowedApplication(name) }
-                        .onFailure { Log.w(TAG, "не удалось исключить пакет $name", it) }
+                if (physNet != null) {
+                    runCatching { setUnderlyingNetworks(arrayOf(physNet)) }
+                } else {
+                    runCatching { setUnderlyingNetworks(null) }
                 }
-            }
 
-            val descriptor = runCatching { builder.establish() }.getOrNull()
-            if (descriptor == null) {
-                Log.e(TAG, "establish() не выдал дескриптор TUN")
-                TunnelStateHolder.update(
-                    TunnelStateHolder.State.Failed,
-                    "система не выдала интерфейс VPN",
-                    pausedWifi = "",
-                )
-                runCatching { TachyonAppWidget.updateAll(this) }
-                stopVpnForeground()
-                stopSelf()
-                return
-            }
-            if (stopRequested.get()) {
-                runCatching { descriptor.close() }
-                closeTun()
-                stopVpnForeground()
-                stopSelf()
-                return
-            }
-            if (physNet != null) {
-                runCatching { setUnderlyingNetworks(arrayOf(physNet)) }
-            } else {
-                runCatching { setUnderlyingNetworks(null) }
-            }
-
-            val corePfd = duplicateTunDescriptor(descriptor)
-            if (corePfd == null) {
+                val corePfd = duplicateTunDescriptor(descriptor)
+                if (corePfd == null) {
+                    synchronized(tunLock) {
+                        runCatching { descriptor.close() }
+                    }
+                    if (startGeneration.get() == gen) {
+                        TunnelStateHolder.update(
+                            TunnelStateHolder.State.Failed,
+                            "не удалось подготовить дескриптор TUN",
+                            pausedWifi = "",
+                        )
+                        runCatching { TachyonAppWidget.updateAll(this) }
+                        closeTun()
+                        stopVpnForeground()
+                        stopSelf()
+                    } else {
+                        closeTun()
+                    }
+                    return false
+                }
                 synchronized(tunLock) {
-                    runCatching { descriptor.close() }
+                    if (stopRequested.get() || startGeneration.get() != gen) {
+                        runCatching { corePfd.close() }
+                        runCatching { descriptor.close() }
+                        if (startGeneration.get() == gen) {
+                            stopVpnForeground()
+                            stopSelf()
+                        }
+                        return false
+                    }
+                    tunDescriptor = descriptor
+                    coreTunDescriptor = corePfd
                 }
-                TunnelStateHolder.update(
-                    TunnelStateHolder.State.Failed,
-                    "не удалось подготовить дескриптор TUN",
-                    pausedWifi = "",
-                )
-                runCatching { TachyonAppWidget.updateAll(this) }
-                closeTun()
-                stopVpnForeground()
-                stopSelf()
-                return
+                coreTunFd = corePfd.fd
+
+                val protectSocket = File(filesDir, PROTECT_SOCKET_NAME)
+                protectSocket.delete()
+                val opened = TachyonCore.protectOpen(protectSocket.absolutePath)
+                if (opened != 0) {
+                    Log.e(TAG, "protectOpen вернул $opened: ${TachyonCore.lastError()}")
+                    closeTun()
+                    if (startGeneration.get() == gen) {
+                        TunnelStateHolder.update(
+                            TunnelStateHolder.State.Failed,
+                            "не удалось открыть канал защиты сокетов",
+                            pausedWifi = "",
+                        )
+                        runCatching { TachyonAppWidget.updateAll(this) }
+                        stopVpnForeground()
+                        stopSelf()
+                    }
+                    return false
+                }
+                activeProtectPath = protectSocket.absolutePath
+
+                protectThread = Thread({
+                    try {
+                        TachyonCore.protectLoop(this)
+                    } catch (error: Throwable) {
+                        Log.e(TAG, "protectLoop прерван", error)
+                    }
+                }, "tachyon-protect").apply {
+                    isDaemon = true
+                    start()
+                }
             }
-            synchronized(tunLock) {
-                if (stopRequested.get()) {
-                    runCatching { corePfd.close() }
-                    runCatching { descriptor.close() }
+
+            if (stopRequested.get() || startGeneration.get() != gen) {
+                runCatching { TachyonCore.protectClose() }
+                protectThread?.interrupt()
+                runCatching { protectThread?.join(300) }
+                protectThread = null
+                closeTun()
+                if (startGeneration.get() == gen) {
                     stopVpnForeground()
                     stopSelf()
-                    return
                 }
-                tunDescriptor = descriptor
-                coreTunDescriptor = corePfd
+                return false
             }
-            coreTunFd = corePfd.fd
 
-            val protectSocket = File(filesDir, PROTECT_SOCKET_NAME)
-            protectSocket.delete()
-            val opened = TachyonCore.protectOpen(protectSocket.absolutePath)
-            if (opened != 0) {
-                Log.e(TAG, "protectOpen вернул $opened: ${TachyonCore.lastError()}")
-                TunnelStateHolder.update(
-                    TunnelStateHolder.State.Failed,
-                    "не удалось открыть канал защиты сокетов",
-                    pausedWifi = "",
+            val logFile = File(filesDir, LOG_FILE_NAME)
+            runCatching { logFile.writeText("") }
+            protectPath = activeProtectPath
+            logPath = logFile.absolutePath
+            Log.i(
+                TAG,
+                "Запуск ядра: server=$currentServerName, mtu=$mtu, proxyOnly=$proxyOnly, configBytes=${config.length}",
+            )
+
+            runCatching {
+                TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this))
+                syncUidPackagesToCore()
+            }
+
+            running = true
+            pausedByWifi = false
+            val coreGen = gen
+            coreThread = Thread({
+                val code = TachyonCore.start(
+                    config,
+                    coreTunFd,
+                    activeProtectPath,
+                    logFile.absolutePath,
                 )
-                runCatching { TachyonAppWidget.updateAll(this) }
-                closeTun()
-                stopVpnForeground()
-                stopSelf()
-                return
-            }
-            activeProtectPath = protectSocket.absolutePath
-
-            protectThread = Thread({
-                try {
-                    TachyonCore.protectLoop(this)
-                } catch (error: Throwable) {
-                    Log.e(TAG, "protectLoop прерван", error)
+                if (startGeneration.get() != coreGen) {
+                    return@Thread
                 }
-            }, "tachyon-protect").apply {
+                if (code != 0) {
+                    running = false
+                    runCatching { TachyonCore.protectClose() }
+                    protectThread?.interrupt()
+                    runCatching { protectThread?.join(300) }
+                    protectThread = null
+                    closeTun()
+                    stopWifiWatcher()
+                    stopNetworkWatcher()
+                    val error = TachyonCore.lastError() ?: "ядро не стартовало (код $code)"
+                    Log.e(TAG, error)
+                    if (stopRequested.get()) {
+                        TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
+                    } else {
+                        TunnelStateHolder.update(TunnelStateHolder.State.Failed, error, pausedWifi = "")
+                    }
+                    runCatching { TachyonAppWidget.updateAll(this) }
+                    stopVpnForeground()
+                    stopSelf()
+                } else if (stopRequested.get()) {
+                    running = false
+                    runCatching { TachyonCore.stop() }
+                    runCatching { TachyonCore.protectClose() }
+                    protectThread?.interrupt()
+                    runCatching { protectThread?.join(300) }
+                    protectThread = null
+                    closeTun()
+                    stopWifiWatcher()
+                    stopNetworkWatcher()
+                    TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
+                    runCatching { TachyonAppWidget.updateAll(this) }
+                    stopVpnForeground()
+                    stopSelf()
+                } else {
+                    running = true
+                    pausedByWifi = false
+                    TunnelStateHolder.update(TunnelStateHolder.State.Running, null, pausedWifi = "")
+                    runCatching { TachyonAppWidget.updateAll(this) }
+                    startStatsLoop()
+                }
+            }, "tachyon-core").apply {
                 isDaemon = true
                 start()
             }
-        }
-
-        if (stopRequested.get()) {
-            runCatching { TachyonCore.protectClose() }
-            protectThread?.interrupt()
-            runCatching { protectThread?.join(300) }
-            protectThread = null
-            closeTun()
-            stopVpnForeground()
-            stopSelf()
-            return
-        }
-
-        val logFile = File(filesDir, LOG_FILE_NAME)
-        runCatching { logFile.writeText("") }
-        protectPath = activeProtectPath
-        logPath = logFile.absolutePath
-        Log.i(
-            TAG,
-            "Запуск ядра: server=$currentServerName, mtu=$mtu, proxyOnly=$proxyOnly, configBytes=${config.length}",
-        )
-
-        runCatching {
-            TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this))
-            syncUidPackagesToCore()
-        }
-
-        running = true
-        pausedByWifi = false
-        coreThread = Thread({
-            val code = TachyonCore.start(
-                config,
-                coreTunFd,
-                activeProtectPath,
-                logFile.absolutePath,
-            )
-            if (code != 0) {
-                running = false
-                runCatching { TachyonCore.protectClose() }
-                protectThread?.interrupt()
-                runCatching { protectThread?.join(300) }
-                protectThread = null
-                closeTun()
-                val error = TachyonCore.lastError() ?: "ядро не стартовало (код $code)"
-                Log.e(TAG, error)
-                if (stopRequested.get()) {
-                    TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
-                } else {
-                    TunnelStateHolder.update(TunnelStateHolder.State.Failed, error, pausedWifi = "")
-                }
-                runCatching { TachyonAppWidget.updateAll(this) }
-                stopVpnForeground()
-                stopSelf()
-            } else if (stopRequested.get()) {
-                running = false
-                runCatching { TachyonCore.stop() }
-                runCatching { TachyonCore.protectClose() }
-                protectThread?.interrupt()
-                runCatching { protectThread?.join(300) }
-                protectThread = null
-                closeTun()
-                TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
-                runCatching { TachyonAppWidget.updateAll(this) }
-                stopVpnForeground()
-                stopSelf()
-            } else {
-                running = true
-                pausedByWifi = false
-                TunnelStateHolder.update(TunnelStateHolder.State.Running, null, pausedWifi = "")
-                runCatching { TachyonAppWidget.updateAll(this) }
-                startStatsLoop()
+            return true
+        } finally {
+            if (pendingStartCount.get() <= 0) {
+                starting = false
             }
-        }, "tachyon-core").apply {
-            isDaemon = true
-            start()
         }
     }
 
@@ -1024,16 +1184,24 @@ class TachyonVpnService : VpnService() {
         stopWifiWatcher()
         stopNetworkWatcher()
         stopCoreAndTunOnly()
-        currentConfig = null
-        TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
-        runCatching { TachyonAppWidget.updateAll(this) }
-        stopVpnForeground()
+        if (pendingStartCount.get() == 0 && !starting) {
+            currentConfig = null
+            TunnelStateHolder.update(TunnelStateHolder.State.Stopped, null, pausedWifi = "")
+            runCatching { TachyonAppWidget.updateAll(this) }
+            stopVpnForeground()
+        }
     }
 
     override fun onDestroy() {
+        startGeneration.incrementAndGet()
+        pendingStartCount.set(0)
+        starting = false
         stopRequested.set(true)
         running = false
         pausedByWifi = false
+        forceOverrideWifiSsid = ""
+        forceOverridePendingSsid = false
+        forceOverridePendingDeadlineMs = 0L
         foregroundStarted = false
         notificationDismissed = false
         stopWifiWatcher()
@@ -1043,14 +1211,30 @@ class TachyonVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        val revokeGen = startGeneration.incrementAndGet()
+        pendingStartCount.set(0)
+        starting = false
         stopRequested.set(true)
         running = false
         pausedByWifi = false
+        forceOverrideWifiSsid = ""
+        forceOverridePendingSsid = false
+        forceOverridePendingDeadlineMs = 0L
         stopWifiWatcher()
         stopNetworkWatcher()
         lifecycleExecutor.execute {
-            stopTunnel()
-            stopSelf()
+            if (startGeneration.get() == revokeGen) {
+                stopTunnel()
+                if (startGeneration.get() == revokeGen &&
+                    pendingStartCount.get() == 0 &&
+                    !starting &&
+                    !running
+                ) {
+                    stopSelf()
+                }
+            } else {
+                stopCoreAndTunOnly()
+            }
         }
         super.onRevoke()
     }

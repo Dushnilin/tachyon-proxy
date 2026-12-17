@@ -3200,6 +3200,977 @@ tun-mtu 1480
       expect(minimal.sizeTrs, 0);
     });
   });
+
+  group('Виртуальные группы серверов (URLTest) и маршрутизация', () {
+    Profile node(String id, String name, String host, {String subId = 'sub1'}) {
+      return Profile(
+        id: id,
+        name: name,
+        type: 'vless',
+        server: host,
+        port: 443,
+        uuid: '11111111-2222-3333-4444-555555555555',
+        subscriptionId: subId,
+      );
+    }
+
+    test('SubscriptionEntry сохраняет selectedProfileIds и independentFilters и обратно совместим', () {
+      const entry = SubscriptionEntry(
+        id: 'grp_ai',
+        url: 'group://grp_ai',
+        name: 'Нейросети',
+        mergedSubscriptionIds: ['sub1'],
+        selectedProfileIds: ['p1', 'p3'],
+        independentFilters: true,
+        includeRegex: '⭐️',
+      );
+      expect(entry.isCombinedGroup, isTrue);
+      expect(entry.activeFilterCount, 2);
+
+      final roundtrip = SubscriptionEntry.fromJson(entry.toJson());
+      expect(roundtrip.selectedProfileIds, ['p1', 'p3']);
+      expect(roundtrip.independentFilters, isTrue);
+      expect(roundtrip.isCombinedGroup, isTrue);
+
+      final legacy = SubscriptionEntry.fromJson({
+        'id': 'sub1',
+        'url': 'https://example.org/sub',
+        'name': 'Main',
+      });
+      expect(legacy.selectedProfileIds, isEmpty);
+      expect(legacy.independentFilters, isFalse);
+      expect(legacy.isCombinedGroup, isFalse);
+      expect(legacy.activeFilterCount, 0);
+    });
+
+    test('BalancerSettings.matchesFilter нормализует variation selector для ⭐️ и ⭐', () {
+      final starPlain = node('p1', '⭐ USA-1', '1.1.1.1');
+      final starVs16 = node('p2', '⭐️ DE-2', '2.2.2.2');
+      final lteRu = node('p3', '🇷🇺 Москва LTE', '3.3.3.3');
+
+      expect(
+        BalancerSettings.matchesFilter(starPlain, includeRegexes: const ['⭐️']),
+        isTrue,
+      );
+      expect(
+        BalancerSettings.matchesFilter(starVs16, includeRegexes: const ['⭐']),
+        isTrue,
+      );
+      expect(
+        BalancerSettings.matchesFilter(lteRu, includeRegexes: const ['⭐️']),
+        isFalse,
+      );
+    });
+
+    test('independentFilters позволяет группе «Только RU» работать при глобально исключённом RU', () {
+      final profiles = [
+        node('p_ai_1', '⭐ Финляндия', 'fi.example.com'),
+        node('p_ai_2', '⭐️ Нидерланды', 'nl.example.com'),
+        node('p_ru_1', '🇷🇺 Москва LTE', 'ru1.example.com'),
+        node('p_ru_2', '🇷🇺 СПб', 'ru2.example.com'),
+        node('p_us_1', '🇺🇸 США', 'us.example.com'),
+      ];
+      const baseSub = SubscriptionEntry(
+        id: 'sub1',
+        url: 'https://example.org/sub',
+        name: 'Основная',
+      );
+      const aiGroup = SubscriptionEntry(
+        id: 'grp_ai',
+        url: 'group://grp_ai',
+        name: 'Нейросети',
+        mergedSubscriptionIds: ['sub1'],
+        excludedCountries: ['RU'],
+        includeRegex: '⭐️',
+        independentFilters: true,
+      );
+      const ruGroup = SubscriptionEntry(
+        id: 'grp_ru',
+        url: 'group://grp_ru',
+        name: 'Только RU',
+        mergedSubscriptionIds: ['sub1'],
+        includeRegex: '🇷🇺|Москва|СПб',
+        independentFilters: true,
+      );
+      const globalBalancer = BalancerSettings(excludedCountries: ['RU']);
+      const allSubs = [baseSub, aiGroup, ruGroup];
+
+      final aiCandidates = RuntimeConfig.resolveAutoCandidates(
+        const Profile(
+          id: 'auto:grp_ai',
+          name: 'Автовыбор (Нейросети)',
+          type: 'urltest',
+          server: 'auto',
+          port: 0,
+          subscriptionId: 'grp_ai',
+        ),
+        profiles,
+        subscriptions: allSubs,
+        balancer: globalBalancer,
+      );
+      expect(aiCandidates.map((p) => p.id).toList(), ['p_ai_1', 'p_ai_2']);
+
+      final ruCandidates = RuntimeConfig.resolveAutoCandidates(
+        const Profile(
+          id: 'auto:grp_ru',
+          name: 'Автовыбор (Только RU)',
+          type: 'urltest',
+          server: 'auto',
+          port: 0,
+          subscriptionId: 'grp_ru',
+        ),
+        profiles,
+        subscriptions: allSubs,
+        balancer: globalBalancer,
+      );
+      expect(ruCandidates.map((p) => p.id).toList(), ['p_ru_1', 'p_ru_2']);
+    });
+
+    test('ручной выбор selectedProfileIds и маршрутизация сервисов/правил/приложений через sub:<id>', () {
+      final profiles = [
+        node('p_ai_1', '⭐ Финляндия', 'fi.example.com'),
+        node('p_ai_2', '⭐️ Нидерланды', 'nl.example.com'),
+        node('p_ru_1', '🇷🇺 Москва LTE', 'ru1.example.com'),
+        node('p_lte_1', '🇩🇪 Германия LTE', 'de.example.com'),
+      ];
+      const baseSub = SubscriptionEntry(
+        id: 'sub1',
+        url: 'https://example.org/sub',
+        name: 'Основная',
+      );
+      const manualAiGroup = SubscriptionEntry(
+        id: 'grp_ai',
+        url: 'group://grp_ai',
+        name: 'Нейросети',
+        mergedSubscriptionIds: ['sub1'],
+        selectedProfileIds: ['p_ai_1', 'p_ai_2'],
+        independentFilters: true,
+      );
+      const ruGroup = SubscriptionEntry(
+        id: 'grp_ru',
+        url: 'group://grp_ru',
+        name: 'RU-узел',
+        mergedSubscriptionIds: ['sub1'],
+        includeRegex: 'Москва',
+        independentFilters: true,
+      );
+      const allSubs = [baseSub, manualAiGroup, ruGroup];
+
+      final settings = AppSettings(
+        profiles: profiles,
+        subscriptions: allSubs,
+        selectedProfileId: 'p_lte_1',
+        routingMode: RoutingMode.rules,
+        dns: const DnsSettings(),
+        ruleSets: const [],
+        appsMode: AppsMode.all,
+        appPackages: const [],
+        themeMode: 'dark',
+      );
+      expect(
+        settings.profilesForSubscription('grp_ai').map((p) => p.id).toList(),
+        ['p_ai_1', 'p_ai_2'],
+      );
+
+      final cfg = RuntimeConfig(
+        profile: profiles.last,
+        extraProfiles: profiles,
+        subscriptions: allSubs,
+        allSubscriptions: allSubs,
+        routingMode: RoutingMode.rules,
+        dns: const DnsSettings(),
+        ruleSets: const [],
+        serviceRoutes: const {'youtube': 'sub:grp_ai'},
+        customRules: const [
+          CustomRule(
+            id: 'r1',
+            type: 'domain_suffix',
+            value: 'example.ru',
+            action: 'sub:grp_ru',
+          ),
+        ],
+        appRoutes: const {
+          'com.openai.chatgpt': 'sub:grp_ai',
+          'ru.bank.app': 'sub:grp_ru',
+        },
+      );
+
+      final json = cfg.toJson();
+      final outbounds = (json['outbounds'] as List).cast<Map<String, dynamic>>();
+      final aiOutbound = outbounds.firstWhere((o) => o['tag'] == 'sub-grp-grp_ai');
+      expect(aiOutbound['type'], 'urltest');
+      expect(aiOutbound['outbounds'], ['srv-p_ai_1', 'srv-p_ai_2']);
+
+      final ruOutbound = outbounds.firstWhere((o) => o['tag'] == 'sub-grp-grp_ru');
+      expect(ruOutbound['type'], 'urltest');
+      expect(ruOutbound['outbounds'], ['srv-p_ru_1']);
+
+      final rules = ((json['route'] as Map<String, dynamic>)['rules'] as List)
+          .cast<Map<String, dynamic>>();
+      expect(
+        rules.any((r) =>
+            r['outbound'] == 'sub-grp-grp_ai' &&
+            r['package_name'] is List &&
+            (r['package_name'] as List).contains('com.openai.chatgpt')),
+        isTrue,
+      );
+      expect(
+        rules.any((r) =>
+            r['outbound'] == 'sub-grp-grp_ru' &&
+            r['package_name'] is List &&
+            (r['package_name'] as List).contains('ru.bank.app')),
+        isTrue,
+      );
+      expect(
+        rules.any((r) =>
+            r['outbound'] == 'sub-grp-grp_ru' &&
+            r['domain_suffix'] is List &&
+            (r['domain_suffix'] as List).contains('example.ru')),
+        isTrue,
+      );
+    });
+
+    test('AppController: дубль addSubscription помечает lastDuplicateSubscriptionId, а создание группы не перебивает выбранный сервер', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tmpDir = await Directory.systemTemp.createTemp('tachyon_groups_ctrl_test_');
+      addTearDown(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      const vpnChannel = MethodChannel('app.tachyon.proxy/vpn');
+      const eventsChannel = MethodChannel('app.tachyon.proxy/events');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        if (call.method == 'fetchSubscription') {
+          return jsonEncode({
+            'ok': true,
+            'body': '',
+            'profile_title': 'MySub',
+            'nodes': [
+              {
+                'type': 'vless',
+                'tag': '⭐ NL',
+                'server': '198.51.100.11',
+                'server_port': 443,
+                'uuid': '11111111-2222-3333-4444-555555555555',
+              },
+              {
+                'type': 'vless',
+                'tag': '🇷🇺 RU LTE',
+                'server': '198.51.100.12',
+                'server_port': 443,
+                'uuid': '11111111-2222-3333-4444-555555555555',
+              },
+            ],
+            'primary_tags': ['⭐ NL', '🇷🇺 RU LTE'],
+          });
+        }
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          _ => null,
+        };
+      });
+      messenger.setMockMethodCallHandler(eventsChannel, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(vpnChannel, null);
+        messenger.setMockMethodCallHandler(eventsChannel, null);
+      });
+
+      final controller = AppController(
+        store: SettingsStore(directory: tmpDir.path),
+        bridge: CoreBridge.instance,
+        lists: ListsRepository(directory: tmpDir.path),
+      );
+      addTearDown(controller.dispose);
+      await controller.bootstrap();
+
+      const subUrl = 'https://sub.example.org/test-feed';
+      final firstImport = await controller.importProfiles(subUrl);
+      expect(firstImport, -1);
+      expect(controller.lastDuplicateSubscriptionId, isNull);
+      expect(controller.settings.subscriptions.length, 1);
+      final subId = controller.settings.subscriptions.first.id;
+
+      final selectedBefore = controller.settings.selectedProfileId;
+      final dupImport = await controller.importProfiles(subUrl);
+      expect(dupImport, -1);
+      expect(controller.lastDuplicateSubscriptionId, subId);
+      expect(controller.settings.subscriptions.length, 1);
+
+      final group = await controller.saveCombinedSubscriptionGroup(
+        name: 'Нейросети',
+        memberIds: [subId],
+        includeRegex: '⭐️',
+        independentFilters: true,
+        selectAfterCreate: false,
+      );
+      expect(controller.settings.selectedProfileId, selectedBefore);
+      expect(
+        controller.effectiveProfilesForSubscription(group, fallbackToAll: false).map((p) => p.name).toList(),
+        ['⭐ NL'],
+      );
+
+      final manualGroup = await controller.saveCombinedSubscriptionGroup(
+        name: 'Только RU вручную',
+        memberIds: [subId],
+        selectedProfileIds: [controller.settings.profiles.last.id],
+        independentFilters: true,
+        selectAfterCreate: false,
+      );
+      expect(
+        controller.effectiveProfilesForSubscription(manualGroup, fallbackToAll: false).map((p) => p.name).toList(),
+        ['🇷🇺 RU LTE'],
+      );
+    });
+  });
+
+  group('FPTN как полноценная подписка: настройки, балансировщик и страны', () {
+    test('BalancerSettings.detectCountry и Profile.displayName определяют страны и не дублируют флаги', () {
+      Profile makeNode(String name, {String server = '1.2.3.4'}) => Profile(
+            id: name,
+            name: name,
+            type: 'fptn',
+            server: server,
+            port: 443,
+            password: 'pw',
+          );
+
+      expect(makeNode('Germany - Frankfurt').displayName, '🇩🇪 Germany - Frankfurt');
+      expect(makeNode('Netherlands').displayName, '🇳🇱 Netherlands');
+      expect(makeNode('Finland (Helsinki)').displayName, '🇫🇮 Finland (Helsinki)');
+      expect(makeNode('USA - NY').displayName, '🇺🇸 USA - NY');
+      expect(makeNode('🇩🇪 Berlin').displayName, '🇩🇪 Berlin');
+      expect(makeNode('Custom Node', server: 'de-1.example.de').displayName, '🇩🇪 Custom Node');
+      expect(makeNode('Germany - Frankfurt').detectedCountry?.$3, 'Германия');
+    });
+
+    test('SubscriptionEntry сохраняет fptnObfuscation, fptnSni, fptnMtu, fptnNetwork с обратной совместимостью', () {
+      const sub = SubscriptionEntry(
+        id: 's_fptn',
+        url: 'fptn:abc',
+        name: 'FPTN Pro',
+        fptnObfuscation: 'reality_firefox151',
+        fptnSni: 'yandex.ru',
+        fptnMtu: 1360,
+        fptnNetwork: 'tcp',
+      );
+      final restored = SubscriptionEntry.fromJson(sub.toJson());
+      expect(restored.fptnObfuscation, 'reality_firefox151');
+      expect(restored.fptnSni, 'yandex.ru');
+      expect(restored.fptnMtu, 1360);
+      expect(restored.fptnNetwork, 'tcp');
+
+      final legacy = SubscriptionEntry.fromJson({
+        'id': 's_old',
+        'url': 'fptn:old',
+        'name': 'Old FPTN',
+      });
+      expect(legacy.fptnObfuscation, isEmpty);
+      expect(legacy.fptnSni, isEmpty);
+      expect(legacy.fptnMtu, 0);
+      expect(legacy.fptnNetwork, isEmpty);
+    });
+
+    test('Profile.toOutbound для fptn наследует настройки подписки, допускает override ноды и не добавляет лишних полей', () {
+      const sub = SubscriptionEntry(
+        id: 's_fptn',
+        url: 'fptn:abc',
+        name: 'FPTN',
+        fptnObfuscation: 'reality',
+        fptnSni: 'yandex.ru',
+        fptnMtu: 1380,
+        fptnNetwork: 'tcp',
+      );
+      const inheritedNode = Profile(
+        id: 'f1',
+        name: 'Germany - Frankfurt',
+        type: 'fptn',
+        server: '198.51.100.10',
+        port: 443,
+        password: 'secret',
+        subscriptionId: 's_fptn',
+        extra: {
+          'username': 'u1',
+          'md5_fingerprint': '00112233445566778899aabbccddeeff',
+          'security': 'none',
+          'fp': 'chrome',
+          'network_scope': 'wifi',
+        },
+      );
+      final out1 = inheritedNode.toOutbound(tag: 'proxy', subscription: sub);
+      expect(out1['type'], 'fptn');
+      expect(out1['obfuscation'], 'reality');
+      expect(out1['sni'], 'yandex.ru');
+      expect(out1['mtu'], 1380);
+      expect(out1['network_list'], ['tcp']);
+      expect(out1['username'], 'u1');
+      expect(out1['md5_fingerprint'], '00112233445566778899aabbccddeeff');
+      expect(out1.containsKey('security'), isFalse);
+      expect(out1.containsKey('fp'), isFalse);
+      expect(out1.containsKey('tls'), isFalse);
+      expect(out1.containsKey('transport'), isFalse);
+      expect(out1.containsKey('network_scope'), isFalse);
+
+      const overrideNode = Profile(
+        id: 'f2',
+        name: 'Finland',
+        type: 'fptn',
+        server: '198.51.100.20',
+        port: 443,
+        password: 'secret',
+        subscriptionId: 's_fptn',
+        extra: {
+          'username': 'u1',
+          'obfuscation': 'none',
+          'sni': 'vk.com',
+          'mtu': 1280,
+          'network_list': ['udp'],
+        },
+      );
+      final out2 = overrideNode.toOutbound(tag: 'proxy', subscription: sub);
+      expect(out2['obfuscation'], 'none');
+      expect(out2['sni'], 'vk.com');
+      expect(out2['mtu'], 1280);
+      expect(out2['network_list'], ['udp']);
+
+      const realityNoSniIp = Profile(
+        id: 'f3',
+        name: 'Netherlands',
+        type: 'fptn',
+        server: '198.51.100.30',
+        port: 443,
+        password: 'secret',
+        extra: {'username': 'u1', 'obfuscation': 'reality_chrome149'},
+      );
+      final out3 = realityNoSniIp.toOutbound(tag: 'proxy');
+      expect(out3['obfuscation'], 'reality_chrome149');
+      expect(out3['sni'], 'www.cloudflare.com');
+    });
+
+    test('RuntimeConfig.toJson строит urltest для FPTN с фильтрами стран и поддержкой групп/правил/приложений', () {
+      const fptnSub = SubscriptionEntry(
+        id: 's_fptn',
+        url: 'fptn:tok',
+        name: 'MyFPTN',
+        excludedCountries: ['RU'],
+        fptnObfuscation: 'reality',
+        fptnSni: 'www.cloudflare.com',
+      );
+      const deGroup = SubscriptionEntry(
+        id: 'grp_de',
+        url: 'group://grp_de',
+        name: 'FPTN DE',
+        mergedSubscriptionIds: ['s_fptn'],
+        includeRegex: 'Germany',
+        independentFilters: true,
+      );
+      const fDe = Profile(
+        id: 'f_de',
+        name: 'Germany - Frankfurt',
+        type: 'fptn',
+        server: '198.51.100.1',
+        port: 443,
+        password: 'pw',
+        subscriptionId: 's_fptn',
+        extra: {'username': 'u1'},
+      );
+      const fNl = Profile(
+        id: 'f_nl',
+        name: 'Netherlands - Amsterdam',
+        type: 'fptn',
+        server: '198.51.100.2',
+        port: 443,
+        password: 'pw',
+        subscriptionId: 's_fptn',
+        extra: {'username': 'u1'},
+      );
+      const fRu = Profile(
+        id: 'f_ru',
+        name: 'Russia - Moscow',
+        type: 'fptn',
+        server: '198.51.100.3',
+        port: 443,
+        password: 'pw',
+        subscriptionId: 's_fptn',
+        extra: {'username': 'u1'},
+      );
+
+      final cfg = RuntimeConfig(
+        profile: const Profile(
+          id: 'auto:s_fptn',
+          name: 'Автовыбор (MyFPTN)',
+          type: 'urltest',
+          server: 'auto',
+          port: 0,
+          subscriptionId: 's_fptn',
+        ),
+        extraProfiles: const [fDe, fNl, fRu],
+        subscriptions: const [fptnSub, deGroup],
+        allSubscriptions: const [fptnSub, deGroup],
+        routingMode: RoutingMode.rules,
+        dns: const DnsSettings(),
+        ruleSets: const [],
+        serviceRoutes: const {'youtube': 'sub:grp_de'},
+        appRoutes: const {'com.example.app': 'profile:f_nl'},
+      );
+
+      final json = cfg.toJson();
+      final outbounds = (json['outbounds'] as List).cast<Map<String, dynamic>>();
+      final proxyGrp = outbounds.firstWhere((o) => o['tag'] == 'proxy');
+      expect(proxyGrp['type'], 'urltest');
+      expect((proxyGrp['outbounds'] as List).length, 2);
+
+      final auto0 = outbounds.firstWhere((o) => o['tag'] == 'auto-srv-0');
+      expect(auto0['type'], 'fptn');
+      expect(auto0['obfuscation'], 'reality');
+      expect(auto0['sni'], 'www.cloudflare.com');
+
+      final deGrpOut = outbounds.firstWhere((o) => o['tag'] == 'sub-grp-grp_de');
+      expect(deGrpOut['type'], 'urltest');
+      expect(deGrpOut['outbounds'], ['srv-f_de']);
+
+      final srvNl = outbounds.firstWhere((o) => o['tag'] == 'srv-f_nl');
+      expect(srvNl['obfuscation'], 'reality');
+      expect(srvNl['sni'], 'www.cloudflare.com');
+
+      final rules = ((json['route'] as Map<String, dynamic>)['rules'] as List)
+          .cast<Map<String, dynamic>>();
+      expect(
+        rules.any((r) =>
+            r['outbound'] == 'srv-f_nl' &&
+            r['package_name'] is List &&
+            (r['package_name'] as List).contains('com.example.app')),
+        isTrue,
+      );
+    });
+
+    test('AppController.importFptnToken сохраняет настройки FPTN, фильтры стран и индивидуальные override нод', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tmpDir = await Directory.systemTemp.createTemp('tachyon_fptn_ctrl_test_');
+      addTearDown(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      const vpnChannel = MethodChannel('app.tachyon.proxy/vpn');
+      const eventsChannel = MethodChannel('app.tachyon.proxy/events');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          _ => null,
+        };
+      });
+      messenger.setMockMethodCallHandler(eventsChannel, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(vpnChannel, null);
+        messenger.setMockMethodCallHandler(eventsChannel, null);
+      });
+
+      final controller = AppController(
+        store: SettingsStore(directory: tmpDir.path),
+        bridge: CoreBridge.instance,
+        lists: ListsRepository(directory: tmpDir.path),
+      );
+      addTearDown(controller.dispose);
+      await controller.bootstrap();
+
+      const fptnJson = '''
+{
+  "version": 1,
+  "service_name": "FptnAlpha",
+  "username": "alice",
+  "password": "pw",
+  "servers": [
+    {"name": "Germany - Berlin", "host": "198.51.100.1", "port": 443},
+    {"name": "Netherlands - AMS", "host": "198.51.100.2", "port": 443},
+    {"name": "Russia - MSK", "host": "198.51.100.3", "port": 443}
+  ]
+}
+''';
+      final token = 'fptn:${_base64(fptnJson)}';
+      final count = await controller.importFptnToken(
+        token,
+        fptnObfuscation: 'reality',
+        fptnSni: 'yandex.ru',
+        fptnMtu: 1360,
+        fptnNetwork: 'tcp',
+        excludedCountries: const ['RU'],
+      );
+      expect(count, 3);
+
+      final sub = controller.settings.subscriptions.single;
+      expect(sub.isFptnToken, isTrue);
+      expect(sub.fptnObfuscation, 'reality');
+      expect(sub.fptnSni, 'yandex.ru');
+      expect(sub.fptnMtu, 1360);
+      expect(sub.fptnNetwork, 'tcp');
+      expect(sub.excludedCountries, ['RU']);
+      expect(
+        controller.effectiveProfilesForSubscription(sub).map((p) => p.displayName).toList(),
+        ['🇩🇪 Germany - Berlin', '🇳🇱 Netherlands - AMS'],
+      );
+
+      // Задаём индивидуальное переопределение первой ноды и обновляем токен заново
+      final deNode = controller.settings.profiles.first;
+      await controller.addProfile(
+        Profile.fromJson({
+          ...deNode.toJson(),
+          'sni': 'vk.com',
+          'extra': {
+            ...deNode.extra,
+            'obfuscation': 'none',
+            'sni': 'vk.com',
+          },
+        }),
+      );
+
+      await controller.importFptnToken(
+        token,
+        targetSubId: sub.id,
+        selectBalancer: false,
+      );
+      final updatedSub = controller.settings.subscriptions.single;
+      expect(updatedSub.fptnObfuscation, 'reality');
+      expect(updatedSub.fptnSni, 'yandex.ru');
+      expect(updatedSub.excludedCountries, ['RU']);
+
+      final updatedDe = controller.settings.profiles.firstWhere((p) => p.server == '198.51.100.1');
+      expect(updatedDe.effectiveFptnObfuscation(subscription: updatedSub), 'none');
+      expect(updatedDe.effectiveFptnSni(subscription: updatedSub), 'vk.com');
+    });
+  });
+
+  group('стабильность запуска, grace period и докачка списков', () {
+    test('failover watchdog уважает startup grace period 35с, не срабатывает при idle трафике и требует 2 сбоев подряд', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tmpDir = await Directory.systemTemp.createTemp('tachyon_failover_grace_');
+      addTearDown(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        try {
+          if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+        } catch (_) {}
+      });
+
+      final serverSock = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => serverSock.close());
+
+      var startCalls = 0;
+      const vpnChannel = MethodChannel('app.tachyon.proxy/vpn');
+      const eventsChannel = MethodChannel('app.tachyon.proxy/events');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        if (call.method == 'start') {
+          startCalls++;
+          return null;
+        }
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          'stats' => jsonEncode({'running': true, 'up': 0, 'down': 0, 'connections': 0}),
+          _ => null,
+        };
+      });
+      messenger.setMockMethodCallHandler(eventsChannel, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(vpnChannel, null);
+        messenger.setMockMethodCallHandler(eventsChannel, null);
+      });
+
+      final profile = Profile(
+        id: 'p',
+        name: 'p',
+        type: 'vless',
+        server: '127.0.0.1',
+        port: serverSock.port,
+        uuid: 'uuid-1',
+      );
+
+      final store = SettingsStore(directory: tmpDir.path);
+      await store.save(
+        AppSettings(
+          dns: DnsSettings(
+            fakeIp: false,
+            checkedAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+          serviceRoutes: const {},
+          profiles: [profile],
+          selectedProfileId: 'p',
+        ),
+      );
+
+      var fakeNow = DateTime(2026, 12, 17, 12, 0, 0);
+      final probeQueue = <int>[];
+      var defaultProbeResult = -1;
+
+      final controller = AppController(
+        store: store,
+        bridge: CoreBridge.instance,
+        lists: ListsRepository(directory: tmpDir.path),
+        nowProvider: () => fakeNow,
+        urlPingProbeOverride: () async =>
+            probeQueue.isNotEmpty ? probeQueue.removeAt(0) : defaultProbeResult,
+      );
+      addTearDown(controller.dispose);
+      await controller.bootstrap();
+
+      await controller.toggleTunnel();
+      expect(startCalls, 1);
+      expect(controller.lastConnectedAtForTest, isNull);
+
+      // Нативный слой сообщает connected: фиксируется _lastConnectedAt.
+      CoreBridge.instance.onState?.call(const TunnelState(status: VpnStatus.connected));
+      expect(controller.lastConnectedAtForTest, fakeNow);
+
+      // 1. В течение первых 35 секунд после подключения failover не должен срабатывать
+      //    даже при сбоях пробы или immediate: true (например, при network_restored).
+      fakeNow = fakeNow.add(const Duration(seconds: 10));
+      defaultProbeResult = -1;
+      await controller.runFailoverCheckForTest();
+      await controller.runFailoverCheckForTest();
+      expect(startCalls, 1);
+
+      fakeNow = fakeNow.add(const Duration(seconds: 24)); // Итого 34с (< 35с)
+      await controller.runFailoverCheckForTest(immediate: true);
+      expect(startCalls, 1);
+
+      // 2. После 35с при простое (downSpeed == 0) и успешной пробе рестарта нет.
+      fakeNow = fakeNow.add(const Duration(seconds: 2)); // Итого 36с (> 35с)
+      defaultProbeResult = 42;
+      await controller.pollTrafficOnceForTest();
+      await controller.pollTrafficOnceForTest();
+      await controller.runFailoverCheckForTest();
+      expect(startCalls, 1);
+
+      // 3. Одиночный сбой пробы (и immediate с восстановлением на подтверждении) не перезапускает туннель.
+      probeQueue.addAll([-1, 35]);
+      await controller.runFailoverCheckForTest();
+      expect(startCalls, 1);
+      await controller.runFailoverCheckForTest();
+      expect(startCalls, 1);
+
+      probeQueue.addAll([-1, 28]);
+      await controller.runFailoverCheckForTest(immediate: true);
+      expect(startCalls, 1);
+
+      // 4. Два реальных последовательных сбоя пробы после grace period вызывают перезапуск.
+      defaultProbeResult = -1;
+      await controller.runFailoverCheckForTest();
+      expect(startCalls, 1);
+      await controller.runFailoverCheckForTest();
+      expect(startCalls, 2);
+    });
+
+    test('ensureRequiredListsDownloaded не перезапускает туннель, если все .trs уже были в конфиге', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+      final tmpDir = await Directory.systemTemp.createTemp('tachyon_lists_no_churn_');
+      addTearDown(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        try {
+          if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+        } catch (_) {}
+      });
+
+      final listsDir = Directory('${tmpDir.path}/lists')..createSync(recursive: true);
+      File('${listsDir.path}/youtube.trs').writeAsBytesSync([0x54, 0x53, 0x52, 0x53, 1, 2, 3, 4]);
+
+      var httpRequests = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        httpRequests++;
+        req.response.statusCode = 200;
+        req.response.add([0x54, 0x53, 0x52, 0x53, 1, 2, 3, 4]);
+        await req.response.close();
+      });
+
+      var startCalls = 0;
+      const vpnChannel = MethodChannel('app.tachyon.proxy/vpn');
+      const eventsChannel = MethodChannel('app.tachyon.proxy/events');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        if (call.method == 'start') {
+          startCalls++;
+          return null;
+        }
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          _ => null,
+        };
+      });
+      messenger.setMockMethodCallHandler(eventsChannel, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(vpnChannel, null);
+        messenger.setMockMethodCallHandler(eventsChannel, null);
+      });
+
+      final store = SettingsStore(directory: tmpDir.path);
+      await store.save(
+        AppSettings(
+          dns: DnsSettings(
+            fakeIp: false,
+            checkedAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+          serviceRoutes: const {'youtube': 'proxy'},
+          profiles: [_vlessProfile()],
+          selectedProfileId: 'p',
+        ),
+      );
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      final controller = AppController(
+        store: store,
+        bridge: CoreBridge.instance,
+        lists: ListsRepository(
+          directory: tmpDir.path,
+          client: client,
+          baseUrl: 'http://127.0.0.1:${server.port}',
+        ),
+        listRestartGracePeriod: const Duration(milliseconds: 60),
+      );
+      addTearDown(controller.dispose);
+      await controller.bootstrap();
+
+      await controller.toggleTunnel();
+      CoreBridge.instance.onState?.call(const TunnelState(status: VpnStatus.connected));
+      await controller.ensureRequiredListsDownloaded();
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+
+      expect(httpRequests, 0);
+      expect(startCalls, 1);
+    });
+
+    test('ensureRequiredListsDownloaded ждёт connected + grace period, объединяет вызовы и перезапускает один раз для нового .trs', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+      final tmpDir = await Directory.systemTemp.createTemp('tachyon_lists_deferred_');
+      addTearDown(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        try {
+          if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+        } catch (_) {}
+      });
+
+      final releaseDownload = Completer<void>();
+      var httpRequests = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        httpRequests++;
+        await releaseDownload.future;
+        req.response.statusCode = 200;
+        req.response.add([0x54, 0x53, 0x52, 0x53, 1, 2, 3, 4]);
+        await req.response.close();
+      });
+
+      var startCalls = 0;
+      final startConfigs = <String>[];
+      const vpnChannel = MethodChannel('app.tachyon.proxy/vpn');
+      const eventsChannel = MethodChannel('app.tachyon.proxy/events');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(vpnChannel, (call) async {
+        if (call.method == 'start') {
+          startCalls++;
+          final args = (call.arguments as Map?)?.cast<String, dynamic>();
+          startConfigs.add((args?['config'] as String?) ?? '');
+          return null;
+        }
+        return switch (call.method) {
+          'status' => <String, dynamic>{'status': 'disconnected', 'error': '', 'server': ''},
+          'filesDir' => tmpDir.path,
+          'networkInfo' => 'wifi',
+          'wifiInfo' => <String, dynamic>{'ssid': '', 'isWifi': false},
+          _ => null,
+        };
+      });
+      messenger.setMockMethodCallHandler(eventsChannel, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(vpnChannel, null);
+        messenger.setMockMethodCallHandler(eventsChannel, null);
+      });
+
+      final store = SettingsStore(directory: tmpDir.path);
+      await store.save(
+        AppSettings(
+          dns: DnsSettings(
+            fakeIp: false,
+            checkedAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+          serviceRoutes: const {'youtube': 'proxy'},
+          profiles: [_vlessProfile()],
+          selectedProfileId: 'p',
+        ),
+      );
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      final controller = AppController(
+        store: store,
+        bridge: CoreBridge.instance,
+        lists: ListsRepository(
+          directory: tmpDir.path,
+          client: client,
+          baseUrl: 'http://127.0.0.1:${server.port}',
+        ),
+        listRestartGracePeriod: const Duration(milliseconds: 140),
+      );
+      addTearDown(controller.dispose);
+      await controller.bootstrap();
+
+      // При старте youtube.trs ещё отсутствует на диске: запускается без него, в состоянии connecting.
+      await controller.toggleTunnel();
+      expect(startCalls, 1);
+      expect(controller.tunnel.status, VpnStatus.connecting);
+
+      // Запускаем перекрывающийся вызов докачки и отдаём файл пока статус ещё connecting.
+      final secondEnsure = controller.ensureRequiredListsDownloaded();
+      releaseDownload.complete();
+      await secondEnsure;
+
+      // Пока туннель в состоянии connecting, рестарта быть не должно.
+      expect(startCalls, 1);
+      expect(File('${tmpDir.path}/lists/youtube.trs').existsSync(), isTrue);
+
+      // Переходим в connected: сразу после подключения (внутри grace period) рестарта всё ещё нет.
+      CoreBridge.instance.onState?.call(const TunnelState(status: VpnStatus.connected));
+      expect(startCalls, 1);
+
+      // После истечения grace period происходит ровно один объединённый рестарт уже с youtube.trs.
+      await Future<void>.delayed(const Duration(milliseconds: 280));
+      expect(startCalls, 2);
+      expect(httpRequests, 1);
+      expect(startConfigs.last, contains('youtube.trs'));
+
+      // Повторный вызов ensureRequiredListsDownloaded не вызывает лишних рестартов.
+      await controller.ensureRequiredListsDownloaded();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(startCalls, 2);
+    });
+  });
 }
 
 DnsResult _result(

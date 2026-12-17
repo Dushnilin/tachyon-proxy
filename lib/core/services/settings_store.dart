@@ -328,6 +328,17 @@ class AppSettings {
     if (subId.isNotEmpty) {
       for (final s in subscriptions) {
         if (s.id == subId && s.isCombinedGroup) {
+          if (s.selectedProfileIds.isNotEmpty) {
+            final wanted = s.selectedProfileIds.toSet();
+            final out = <Profile>[];
+            final seenIds = <String>{};
+            for (final p in visibleProfiles) {
+              if (wanted.contains(p.id) && seenIds.add(p.id)) {
+                out.add(p);
+              }
+            }
+            return out;
+          }
           final bySub = profilesBySubscription;
           final out = <Profile>[];
           final seenIds = <String>{};

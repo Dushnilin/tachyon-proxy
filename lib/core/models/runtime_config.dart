@@ -142,11 +142,13 @@ class Profile {
   }
 
   /// Короткая строка с протоколом и адресом для списков серверов.
-  String get displayMetaLine {
+  String get displayMetaLine => displayMetaLineFor();
+
+  String displayMetaLineFor({SubscriptionEntry? subscription}) {
     if (isSubscriptionBalancer) {
       return 'URLTEST · БАЛАНСИРОВЩИК · ${_pluralServers(subscriptionBalancerMembers.length)}';
     }
-    return '$fullTransportLabel · $server:$port';
+    return '${transportLabelFor(subscription: subscription)} · $server:$port';
   }
 
   bool get isReality =>
@@ -257,6 +259,7 @@ class Profile {
       'wireguard',
       'openvpn-client',
       'tailscale',
+      'fptn',
       'shadowsocks',
       'socks',
       'ssh',
@@ -275,10 +278,119 @@ class Profile {
     return isReality || sni.isNotEmpty || alpn.isNotEmpty || sec == 'tls' || sec == 'reality';
   }
 
+  /// Режимы обфускации протокола FPTN (синхронизировано с `core-runtime` и `core-config`).
+  static const List<(String id, String label)> fptnObfuscationOptions = [
+    ('tls', 'TLS Obfuscator 2 (стандарт)'),
+    ('none', 'Без обфускации (Plain SNI)'),
+    ('reality', 'Reality — Chrome 149 (по умолч.)'),
+    ('reality_chrome148', 'Reality — Chrome 148'),
+    ('reality_chrome147', 'Reality — Chrome 147'),
+    ('reality_chrome146', 'Reality — Chrome 146'),
+    ('reality_chrome145', 'Reality — Chrome 145'),
+    ('reality_firefox151', 'Reality — Firefox 151'),
+    ('reality_firefox150', 'Reality — Firefox 150'),
+    ('reality_firefox149', 'Reality — Firefox 149'),
+    ('reality_yandex26_4', 'Reality — Yandex 26.4'),
+    ('reality_yandex26_3', 'Reality — Yandex 26.3'),
+    ('reality_yandex25', 'Reality — Yandex 25'),
+    ('reality_yandex24', 'Reality — Yandex 24'),
+    ('reality_safari26_5', 'Reality — Safari 26.5'),
+    ('reality_safari26_4', 'Reality — Safari 26.4'),
+  ];
+
+  static const List<String> fptnRealitySniPresets = [
+    'www.cloudflare.com',
+    'yandex.ru',
+    'vk.com',
+    'gosuslugi.ru',
+    'google.com',
+  ];
+
+  static bool isFptnRealityMode(String raw) {
+    final v = raw.trim().toLowerCase();
+    return v == 'reality' ||
+        v.startsWith('reality_') ||
+        v.startsWith('ksnirealitymode');
+  }
+
+  static String fptnObfuscationShortLabel(String raw) {
+    final v = raw.trim().toLowerCase();
+    if (v.isEmpty || v == 'tls' || v == 'tls_obfuscator' || v == 'ktlsobfuscator' || v == '1' || v == 'obfuscation' || v == 'split') {
+      return 'TLS OBFS';
+    }
+    if (v == 'none' || v == 'sni' || v == 'ksni' || v == '0' || v == 'plain' || v == 'auto-sni') {
+      return 'PLAIN';
+    }
+    if (v == 'reality') return 'REALITY';
+    if (v.startsWith('reality_')) {
+      final suffix = v.substring('reality_'.length).replaceAll('_', ' ');
+      return 'REALITY · ${suffix.toUpperCase()}';
+    }
+    return raw.trim().toUpperCase();
+  }
+
+  (String code, String flag, String label)? get detectedCountry =>
+      BalancerSettings.detectCountry(name, server: server);
+
+  /// Имя профиля с автоматически подставленным флагом страны (если флаг ещё не указан).
+  String get displayName =>
+      BalancerSettings.decorateNameWithFlag(name, server: server);
+
+  String effectiveFptnObfuscation({SubscriptionEntry? subscription}) {
+    final own = (extra['obfuscation'] ?? extra['bypass_method'] ?? '')
+        .toString()
+        .trim();
+    if (own.isNotEmpty) return own;
+    final subVal = subscription?.fptnObfuscation.trim() ?? '';
+    return subVal;
+  }
+
+  String effectiveFptnSni({SubscriptionEntry? subscription}) {
+    final ownExtra = (extra['sni'] ?? '').toString().trim();
+    if (ownExtra.isNotEmpty) return ownExtra;
+    final ownSni = sni.trim();
+    if (ownSni.isNotEmpty) return ownSni;
+    return subscription?.fptnSni.trim() ?? '';
+  }
+
+  int effectiveFptnMtu({SubscriptionEntry? subscription}) {
+    final raw = extra['mtu'];
+    final own = raw is num ? raw.toInt() : int.tryParse('${raw ?? ''}') ?? 0;
+    if (own > 0) return own;
+    return subscription?.fptnMtu ?? 0;
+  }
+
+  String effectiveFptnNetwork({SubscriptionEntry? subscription}) {
+    final raw = extra['network_list'];
+    if (raw is String) {
+      final v = raw.trim().toLowerCase();
+      if (v == 'tcp' || v == 'udp') return v;
+    } else if (raw is List) {
+      final items = raw
+          .map((e) => e.toString().trim().toLowerCase())
+          .where((e) => e == 'tcp' || e == 'udp')
+          .toSet();
+      if (items.length == 1) return items.first;
+      if (items.length >= 2) return '';
+    }
+    final subNet = subscription?.fptnNetwork.trim().toLowerCase() ?? '';
+    if (subNet == 'tcp' || subNet == 'udp') return subNet;
+    return '';
+  }
+
   /// Полное описание для бейджа: протокол, безопасность, flow, транспорт.
-  String get fullTransportLabel {
+  String get fullTransportLabel => transportLabelFor();
+
+  /// Описание транспорта с учётом настроек родительской подписки (например, режима FPTN).
+  String transportLabelFor({SubscriptionEntry? subscription}) {
     if (type == 'urltest') {
       return 'URLTEST · АВТОВЫБОР';
+    }
+    if (type == 'fptn') {
+      final obf = effectiveFptnObfuscation(subscription: subscription);
+      final net = effectiveFptnNetwork(subscription: subscription);
+      final obfLabel = fptnObfuscationShortLabel(obf);
+      return net.isEmpty ? 'FPTN · $obfLabel' : 'FPTN · $obfLabel · ${net.toUpperCase()}';
     }
     final parts = <String>[];
     if (isAmneziaWg) {
@@ -605,7 +717,11 @@ class Profile {
   /// Собирает канонический outbound `tachyon-core` для этого профиля.
   ///
   /// `tag` переопределяется, когда `proxy` занят группой подписки.
-  Map<String, dynamic> toOutbound({String tag = 'proxy', String filesDir = ''}) {
+  Map<String, dynamic> toOutbound({
+    String tag = 'proxy',
+    String filesDir = '',
+    SubscriptionEntry? subscription,
+  }) {
     if (type == 'wireguard') {
       return toWireGuardEndpoint(tag: tag);
     }
@@ -900,20 +1016,61 @@ class Profile {
 
       case 'fptn':
         cleanExtra.remove('tls');
-        if (cleanExtra.containsKey('token')) {
+        final fptnDialer = <String, dynamic>{};
+        for (final key in const [
+          'detour',
+          'domain_resolver',
+          'connect_timeout',
+          'bind_interface',
+          'routing_mark',
+        ]) {
+          final v = cleanExtra.remove(key);
+          if (v != null && v.toString().trim().isNotEmpty) {
+            fptnDialer[key] = v;
+          }
+        }
+        final obf = effectiveFptnObfuscation(subscription: subscription);
+        var effSni = effectiveFptnSni(subscription: subscription);
+        if (isFptnRealityMode(obf) && (effSni.length < 4 || effSni.length > 64)) {
+          final hostIsIp = InternetAddress.tryParse(server.trim()) != null;
+          if (!hostIsIp && server.trim().length >= 4 && server.trim().length <= 64) {
+            effSni = server.trim();
+          } else {
+            effSni = 'www.cloudflare.com';
+          }
+        }
+        final effMtu = effectiveFptnMtu(subscription: subscription);
+        final effNet = effectiveFptnNetwork(subscription: subscription);
+        final fptnKnobs = <String, dynamic>{
+          if (obf.isNotEmpty) 'obfuscation': obf,
+          if (effSni.isNotEmpty) 'sni': effSni,
+          if (effMtu >= 576 && effMtu <= 1500) 'mtu': effMtu,
+          if (effNet == 'tcp' || effNet == 'udp') 'network_list': [effNet],
+          ...fptnDialer,
+        };
+        final token = cleanExtra.remove('token')?.toString().trim() ?? '';
+        if (token.isNotEmpty) {
           return {
             'type': 'fptn',
             'tag': tag,
-            'token': cleanExtra['token'],
+            'token': token,
+            ...fptnKnobs,
           };
         }
+        final username = (cleanExtra.remove('username') ?? cleanExtra.remove('user') ?? '')
+            .toString()
+            .trim();
+        final md5 = (cleanExtra.remove('md5_fingerprint') ?? '').toString().trim();
         return {
           'type': 'fptn',
           'tag': tag,
           'server': server,
           'server_port': port,
+          if (username.isNotEmpty) 'username': username,
           if (password.isNotEmpty) 'password': password,
-        }..addAll(cleanExtra);
+          if (md5.isNotEmpty) 'md5_fingerprint': md5,
+          ...fptnKnobs,
+        };
 
       case 'socks':
         cleanExtra.remove('tls');
@@ -2495,10 +2652,10 @@ class BalancerSettings {
       commonCountryFilters = [
     ('RU', '🇷🇺', 'Россия', ['ru', '🇷🇺', 'rus', 'russia', 'россия', 'мск', 'спб', 'moscow', 'spb']),
     ('NL', '🇳🇱', 'Нидерланды', ['nl', '🇳🇱', 'nld', 'netherlands', 'нидерланды', 'голландия', 'amsterdam', 'амстердам']),
-    ('DE', '🇩🇪', 'Германия', ['de', '🇩🇪', 'deu', 'germany', 'германия', 'frankfurt', 'франкфурт', 'falkenstein']),
+    ('DE', '🇩🇪', 'Германия', ['de', '🇩🇪', 'deu', 'germany', 'германия', 'frankfurt', 'франкфурт', 'falkenstein', 'berlin', 'берлин', 'munich', 'мюнхен']),
     ('FI', '🇫🇮', 'Финляндия', ['fi', '🇫🇮', 'fin', 'finland', 'финляндия', 'helsinki', 'хельсинки']),
-    ('US', '🇺🇸', 'США', ['us', '🇺🇸', 'usa', 'united states', 'сша', 'америка', 'new york', 'dallas', 'miami']),
-    ('GB', '🇬🇧', 'Великобритания', ['gb', 'uk', '🇬🇧', 'united kingdom', 'британия', 'англия', 'london', 'лондон']),
+    ('US', '🇺🇸', 'США', ['us', '🇺🇸', 'usa', 'united states', 'сша', 'америка', 'america', 'new york', 'dallas', 'miami', 'ashburn', 'los angeles', 'chicago', 'seattle', 'silicon valley']),
+    ('GB', '🇬🇧', 'Великобритания', ['gb', 'uk', '🇬🇧', 'united kingdom', 'britain', 'england', 'британия', 'англия', 'london', 'лондон']),
     ('FR', '🇫🇷', 'Франция', ['fr', '🇫🇷', 'fra', 'france', 'франция', 'paris', 'париж']),
     ('TR', '🇹🇷', 'Турция', ['tr', '🇹🇷', 'tur', 'turkey', 'türkiye', 'турция', 'istanbul', 'стамбул']),
     ('KZ', '🇰🇿', 'Казахстан', ['kz', '🇰🇿', 'kaz', 'kazakhstan', 'казахстан', 'алматы', 'астана']),
@@ -2508,8 +2665,108 @@ class BalancerSettings {
     ('LV', '🇱🇻', 'Латвия', ['lv', '🇱🇻', 'lva', 'latvia', 'латвия', 'riga', 'рига']),
     ('EE', '🇪🇪', 'Эстония', ['ee', '🇪🇪', 'est', 'estonia', 'эстония', 'tallinn', 'таллин']),
     ('SG', '🇸🇬', 'Сингапур', ['sg', '🇸🇬', 'sgp', 'singapore', 'сингапур']),
-    ('JP', '🇯🇵', 'Япония', ['jp', '🇯🇵', 'jpn', 'japan', 'япония', 'tokyo', 'токио']),
+    ('JP', '🇯🇵', 'Япония', ['jp', '🇯🇵', 'jpn', 'japan', 'япония', 'tokyo', 'токио', 'osaka', 'осака']),
   ];
+
+  /// Полная таблица стран для автоопределения флагов и расширенной фильтрации.
+  static const List<(String code, String flag, String label, List<String> aliases)>
+      allCountryPresets = [
+    ...commonCountryFilters,
+    ('LT', '🇱🇹', 'Литва', ['lt', '🇱🇹', 'ltu', 'lithuania', 'литва', 'vilnius', 'вильнюс']),
+    ('AT', '🇦🇹', 'Австрия', ['at', '🇦🇹', 'aut', 'austria', 'австрия', 'vienna', 'вена']),
+    ('CH', '🇨🇭', 'Швейцария', ['ch', '🇨🇭', 'che', 'switzerland', 'швейцария', 'zurich', 'цюрих']),
+    ('CZ', '🇨🇿', 'Чехия', ['cz', '🇨🇿', 'cze', 'czech', 'czechia', 'чехия', 'prague', 'прага']),
+    ('ES', '🇪🇸', 'Испания', ['es', '🇪🇸', 'esp', 'spain', 'испания', 'madrid', 'мадрид', 'barcelona']),
+    ('IT', '🇮🇹', 'Италия', ['it', '🇮🇹', 'ita', 'italy', 'италия', 'milan', 'rome', 'милан', 'рим']),
+    ('CA', '🇨🇦', 'Канада', ['ca', '🇨🇦', 'can', 'canada', 'канада', 'toronto', 'montreal', 'vancouver']),
+    ('NO', '🇳🇴', 'Норвегия', ['no', '🇳🇴', 'nor', 'norway', 'норвегия', 'oslo', 'осло']),
+    ('DK', '🇩🇰', 'Дания', ['dk', '🇩🇰', 'dnk', 'denmark', 'дания', 'copenhagen']),
+    ('IE', '🇮🇪', 'Ирландия', ['ie', '🇮🇪', 'irl', 'ireland', 'ирландия', 'dublin', 'дублин']),
+    ('BE', '🇧🇪', 'Бельгия', ['be', '🇧🇪', 'bel', 'belgium', 'бельгия', 'brussels', 'брюссель']),
+    ('RO', '🇷🇴', 'Румыния', ['ro', '🇷🇴', 'rou', 'romania', 'румыния', 'bucharest', 'бухарест']),
+    ('BG', '🇧🇬', 'Болгария', ['bg', '🇧🇬', 'bgr', 'bulgaria', 'болгария', 'sofia', 'софия']),
+    ('MD', '🇲🇩', 'Молдова', ['md', '🇲🇩', 'mda', 'moldova', 'молдова', 'молдавия', 'chisinau']),
+    ('UA', '🇺🇦', 'Украина', ['ua', '🇺🇦', 'ukr', 'ukraine', 'украина', 'kyiv', 'kiev', 'киев']),
+    ('AM', '🇦🇲', 'Армения', ['am', '🇦🇲', 'arm', 'armenia', 'армения', 'yerevan', 'ереван']),
+    ('GE', '🇬🇪', 'Грузия', ['ge', '🇬🇪', 'geo', 'georgia', 'грузия', 'tbilisi', 'тбилиси']),
+    ('AE', '🇦🇪', 'ОАЭ', ['ae', '🇦🇪', 'are', 'uae', 'emirates', 'оаэ', 'dubai', 'дубай']),
+    ('IL', '🇮🇱', 'Израиль', ['il', '🇮🇱', 'isr', 'israel', 'израиль', 'tel aviv']),
+    ('IN', '🇮🇳', 'Индия', ['in', '🇮🇳', 'ind', 'india', 'индия', 'mumbai', 'bangalore', 'delhi']),
+    ('HK', '🇭🇰', 'Гонконг', ['hk', '🇭🇰', 'hkg', 'hong kong', 'hongkong', 'гонконг']),
+    ('KR', '🇰🇷', 'Южная Корея', ['kr', '🇰🇷', 'kor', 'korea', 'корея', 'seoul', 'сеул']),
+    ('AU', '🇦🇺', 'Австралия', ['au', '🇦🇺', 'aus', 'australia', 'австралия', 'sydney', 'melbourne']),
+    ('BR', '🇧🇷', 'Бразилия', ['br', '🇧🇷', 'bra', 'brazil', 'бразилия', 'sao paulo']),
+    ('RS', '🇷🇸', 'Сербия', ['rs', '🇷🇸', 'srb', 'serbia', 'сербия', 'belgrade', 'белград']),
+    ('HU', '🇭🇺', 'Венгрия', ['hu', '🇭🇺', 'hun', 'hungary', 'венгрия', 'budapest', 'будапешт']),
+    ('PT', '🇵🇹', 'Португалия', ['pt', '🇵🇹', 'prt', 'portugal', 'португалия', 'lisbon', 'лиссабон']),
+    ('GR', '🇬🇷', 'Греция', ['gr', '🇬🇷', 'grc', 'greece', 'греция', 'athens', 'афины']),
+    ('CY', '🇨🇾', 'Кипр', ['cy', '🇨🇾', 'cyp', 'cyprus', 'кипр', 'limassol', 'nicosia']),
+    ('SK', '🇸🇰', 'Словакия', ['sk', '🇸🇰', 'svk', 'slovakia', 'словакия', 'bratislava']),
+    ('HR', '🇭🇷', 'Хорватия', ['hr', '🇭🇷', 'hrv', 'croatia', 'хорватия', 'zagreb']),
+    ('LU', '🇱🇺', 'Люксембург', ['lu', '🇱🇺', 'lux', 'luxembourg', 'люксембург']),
+    ('IS', '🇮🇸', 'Исландия', ['is', '🇮🇸', 'isl', 'iceland', 'исландия', 'reykjavik']),
+    ('MX', '🇲🇽', 'Мексика', ['mx', '🇲🇽', 'mex', 'mexico', 'мексика']),
+    ('TW', '🇹🇼', 'Тайвань', ['tw', '🇹🇼', 'twn', 'taiwan', 'тайвань', 'taipei']),
+  ];
+
+  /// Проверяет, есть ли в строке эмодзи-флаг страны (два символа Regional Indicator подряд).
+  static bool hasCountryFlag(String text) {
+    final runes = text.runes.toList(growable: false);
+    for (var i = 0; i + 1 < runes.length; i++) {
+      final a = runes[i];
+      final b = runes[i + 1];
+      if (a >= 0x1F1E6 && a <= 0x1F1FF && b >= 0x1F1E6 && b <= 0x1F1FF) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Определяет страну узла по флагам, названию (на англ./рус.) или хосту.
+  static (String code, String flag, String label)? detectCountry(
+    String name, {
+    String server = '',
+  }) {
+    final nameLower = name.toLowerCase();
+    final serverLower = server.toLowerCase();
+    for (final preset in allCountryPresets) {
+      if (name.contains(preset.$2)) {
+        return (preset.$1, preset.$2, preset.$3);
+      }
+    }
+    for (final preset in allCountryPresets) {
+      for (final alias in preset.$4) {
+        if (alias == preset.$2 || alias.length < 2) continue;
+        if (alias.length <= 3 && RegExp(r'^[a-zа-яё]+$').hasMatch(alias)) {
+          final boundary = RegExp(
+            '(^|[^a-zа-яё0-9])${RegExp.escape(alias)}([^a-zа-яё0-9]|\$)',
+            caseSensitive: false,
+          );
+          if (boundary.hasMatch(nameLower)) {
+            return (preset.$1, preset.$2, preset.$3);
+          }
+        } else if (nameLower.contains(alias)) {
+          return (preset.$1, preset.$2, preset.$3);
+        }
+      }
+      final code = preset.$1.toLowerCase();
+      if (serverLower.endsWith('.$code') ||
+          serverLower.startsWith('$code.') ||
+          serverLower.startsWith('$code-')) {
+        return (preset.$1, preset.$2, preset.$3);
+      }
+    }
+    return null;
+  }
+
+  /// Добавляет флаг страны перед именем профиля, если в имени ещё нет флага и страна определилась.
+  static String decorateNameWithFlag(String name, {String server = ''}) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty || hasCountryFlag(trimmed)) return name;
+    final detected = detectCountry(trimmed, server: server);
+    if (detected == null) return name;
+    return '${detected.$2} $trimmed';
+  }
 
   /// Протоколы для фильтра исключений.
   static const List<(String id, String label)> commonProtocolFilters = [
@@ -2538,14 +2795,17 @@ class BalancerSettings {
     ('socks', 'SOCKS / HTTP'),
   ];
 
+  static final RegExp _variationSelectorsRe = RegExp('[\uFE0E\uFE0F]');
+
   /// Проверяет, соответствует ли строка профиля регулярному выражению (с безопасным откатом к поиску подстроки).
   static bool _matchesRegexOrSubstring(String haystack, String rawPattern) {
-    final pattern = rawPattern.trim();
+    final pattern = rawPattern.replaceAll(_variationSelectorsRe, '').trim();
     if (pattern.isEmpty) return true;
+    final cleanHaystack = haystack.replaceAll(_variationSelectorsRe, '');
     try {
-      return RegExp(pattern, caseSensitive: false).hasMatch(haystack);
+      return RegExp(pattern, caseSensitive: false).hasMatch(cleanHaystack);
     } catch (_) {
-      return haystack.toLowerCase().contains(pattern.toLowerCase());
+      return cleanHaystack.toLowerCase().contains(pattern.toLowerCase());
     }
   }
 
@@ -2620,7 +2880,7 @@ class BalancerSettings {
         final token = rawToken.trim().toLowerCase();
         if (token.isEmpty) continue;
 
-        final preset = commonCountryFilters
+        final preset = allCountryPresets
             .where((c) => c.$1.toLowerCase() == token || c.$2 == token || c.$3.toLowerCase() == token)
             .firstOrNull;
 
@@ -2936,6 +3196,12 @@ class SubscriptionEntry {
     this.mergedSubscriptionIds = const [],
     this.includeRegex = '',
     this.excludeRegex = '',
+    this.selectedProfileIds = const [],
+    this.independentFilters = false,
+    this.fptnObfuscation = '',
+    this.fptnSni = '',
+    this.fptnMtu = 0,
+    this.fptnNetwork = '',
   });
 
   /// Идентификатор: стабилен, участвует в тегах аутбаундов и файлах кэша.
@@ -2983,11 +3249,28 @@ class SubscriptionEntry {
   /// Регулярное выражение (или ключевое слово) для исключения серверов в подписке/группе.
   final String excludeRegex;
 
+  /// Идентификаторы конкретных профилей (`Profile.id`), выбранных пользователем вручную для группы.
+  final List<String> selectedProfileIds;
+
+  /// Если `true`, группа применяет только собственные фильтры и не наследует глобальные/родительские.
+  final bool independentFilters;
+
+  /// Настройки протокола FPTN на уровне подписки (`obfuscation`, `sni`, `mtu`, `network_list`).
+  final String fptnObfuscation;
+  final String fptnSni;
+  final int fptnMtu;
+  final String fptnNetwork;
+
   bool get isCombinedGroup =>
-      mergedSubscriptionIds.isNotEmpty || url.trim().toLowerCase().startsWith('group://');
+      mergedSubscriptionIds.isNotEmpty ||
+      selectedProfileIds.isNotEmpty ||
+      url.trim().toLowerCase().startsWith('group://');
 
   bool containsProfile(Profile p) {
     if (isCombinedGroup) {
+      if (selectedProfileIds.isNotEmpty) {
+        return selectedProfileIds.contains(p.id);
+      }
       if (p.subscriptionId.isEmpty) {
         return mergedSubscriptionIds.contains('__standalone__');
       }
@@ -2995,6 +3278,13 @@ class SubscriptionEntry {
     }
     return p.subscriptionId == id;
   }
+
+  int get activeFilterCount =>
+      excludedCountries.length +
+      excludedProtocols.length +
+      (includeRegex.trim().isNotEmpty ? 1 : 0) +
+      (excludeRegex.trim().isNotEmpty ? 1 : 0) +
+      (selectedProfileIds.isNotEmpty ? 1 : 0);
 
   bool get isFptnToken {
     final u = url.trim().toLowerCase();
@@ -3030,6 +3320,12 @@ class SubscriptionEntry {
     List<String>? mergedSubscriptionIds,
     String? includeRegex,
     String? excludeRegex,
+    List<String>? selectedProfileIds,
+    bool? independentFilters,
+    String? fptnObfuscation,
+    String? fptnSni,
+    int? fptnMtu,
+    String? fptnNetwork,
   }) =>
       SubscriptionEntry(
         id: id,
@@ -3052,6 +3348,12 @@ class SubscriptionEntry {
         mergedSubscriptionIds: mergedSubscriptionIds ?? this.mergedSubscriptionIds,
         includeRegex: includeRegex ?? this.includeRegex,
         excludeRegex: excludeRegex ?? this.excludeRegex,
+        selectedProfileIds: selectedProfileIds ?? this.selectedProfileIds,
+        independentFilters: independentFilters ?? this.independentFilters,
+        fptnObfuscation: fptnObfuscation ?? this.fptnObfuscation,
+        fptnSni: fptnSni ?? this.fptnSni,
+        fptnMtu: fptnMtu ?? this.fptnMtu,
+        fptnNetwork: fptnNetwork ?? this.fptnNetwork,
       );
 
   Map<String, dynamic> toJson() => {
@@ -3080,6 +3382,14 @@ class SubscriptionEntry {
           'mergedSubscriptionIds': mergedSubscriptionIds,
         if (includeRegex.trim().isNotEmpty) 'includeRegex': includeRegex.trim(),
         if (excludeRegex.trim().isNotEmpty) 'excludeRegex': excludeRegex.trim(),
+        if (selectedProfileIds.isNotEmpty)
+          'selectedProfileIds': selectedProfileIds,
+        if (independentFilters) 'independentFilters': true,
+        if (fptnObfuscation.trim().isNotEmpty)
+          'fptnObfuscation': fptnObfuscation.trim(),
+        if (fptnSni.trim().isNotEmpty) 'fptnSni': fptnSni.trim(),
+        if (fptnMtu > 0) 'fptnMtu': fptnMtu,
+        if (fptnNetwork.trim().isNotEmpty) 'fptnNetwork': fptnNetwork.trim(),
       };
 
   static SubscriptionEntry fromJson(Map<String, dynamic> json) {
@@ -3100,6 +3410,11 @@ class SubscriptionEntry {
             .toList(growable: false) ??
         const <String>[];
     final rawMerged = (json['mergedSubscriptionIds'] as List?)
+            ?.map((e) => e.toString().trim())
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false) ??
+        const <String>[];
+    final rawSelectedIds = (json['selectedProfileIds'] as List?)
             ?.map((e) => e.toString().trim())
             .where((s) => s.isNotEmpty)
             .toList(growable: false) ??
@@ -3125,6 +3440,12 @@ class SubscriptionEntry {
       mergedSubscriptionIds: rawMerged,
       includeRegex: (json['includeRegex'] as String?)?.trim() ?? '',
       excludeRegex: (json['excludeRegex'] as String?)?.trim() ?? '',
+      selectedProfileIds: rawSelectedIds,
+      independentFilters: json['independentFilters'] == true,
+      fptnObfuscation: (json['fptnObfuscation'] as String?)?.trim() ?? '',
+      fptnSni: (json['fptnSni'] as String?)?.trim() ?? '',
+      fptnMtu: ((json['fptnMtu'] as num?)?.toInt() ?? 0).clamp(0, 1500),
+      fptnNetwork: (json['fptnNetwork'] as String?)?.trim().toLowerCase() ?? '',
     );
   }
 }
@@ -3362,34 +3683,57 @@ class RuntimeConfig {
     if (basePool.isEmpty) return const <Profile>[];
 
     // 1. Применяем фильтры исключения стран, протоколов и регулярных выражений (подписки + объединённой группы + глобального балансировщика)
+    final useOnlyGroupFilters = targetSub != null &&
+        targetSub.isCombinedGroup &&
+        targetSub.independentFilters;
     final filterPool = basePool.where((p) {
       final sub = subById[p.subscriptionId];
-      final exCountries = <String>[
-        ...balancer.excludedCountries,
-        if (sub != null) ...sub.excludedCountries,
-        if (targetSub != null && targetSub.id != sub?.id) ...targetSub.excludedCountries,
-      ];
-      final exProtocols = <String>[
-        ...balancer.excludedProtocols,
-        if (sub != null) ...sub.excludedProtocols,
-        if (targetSub != null && targetSub.id != sub?.id) ...targetSub.excludedProtocols,
-      ];
-      final incRegexes = <String>[
-        if (balancer.includeRegex.trim().isNotEmpty) balancer.includeRegex.trim(),
-        if (sub != null && sub.includeRegex.trim().isNotEmpty) sub.includeRegex.trim(),
-        if (targetSub != null &&
-            targetSub.id != sub?.id &&
-            targetSub.includeRegex.trim().isNotEmpty)
-          targetSub.includeRegex.trim(),
-      ];
-      final excRegexes = <String>[
-        if (balancer.excludeRegex.trim().isNotEmpty) balancer.excludeRegex.trim(),
-        if (sub != null && sub.excludeRegex.trim().isNotEmpty) sub.excludeRegex.trim(),
-        if (targetSub != null &&
-            targetSub.id != sub?.id &&
-            targetSub.excludeRegex.trim().isNotEmpty)
-          targetSub.excludeRegex.trim(),
-      ];
+      final exCountries = useOnlyGroupFilters
+          ? targetSub.excludedCountries
+          : <String>[
+              ...balancer.excludedCountries,
+              if (sub != null) ...sub.excludedCountries,
+              if (targetSub != null && targetSub.id != sub?.id)
+                ...targetSub.excludedCountries,
+            ];
+      final exProtocols = useOnlyGroupFilters
+          ? targetSub.excludedProtocols
+          : <String>[
+              ...balancer.excludedProtocols,
+              if (sub != null) ...sub.excludedProtocols,
+              if (targetSub != null && targetSub.id != sub?.id)
+                ...targetSub.excludedProtocols,
+            ];
+      final incRegexes = useOnlyGroupFilters
+          ? <String>[
+              if (targetSub.includeRegex.trim().isNotEmpty)
+                targetSub.includeRegex.trim(),
+            ]
+          : <String>[
+              if (balancer.includeRegex.trim().isNotEmpty)
+                balancer.includeRegex.trim(),
+              if (sub != null && sub.includeRegex.trim().isNotEmpty)
+                sub.includeRegex.trim(),
+              if (targetSub != null &&
+                  targetSub.id != sub?.id &&
+                  targetSub.includeRegex.trim().isNotEmpty)
+                targetSub.includeRegex.trim(),
+            ];
+      final excRegexes = useOnlyGroupFilters
+          ? <String>[
+              if (targetSub.excludeRegex.trim().isNotEmpty)
+                targetSub.excludeRegex.trim(),
+            ]
+          : <String>[
+              if (balancer.excludeRegex.trim().isNotEmpty)
+                balancer.excludeRegex.trim(),
+              if (sub != null && sub.excludeRegex.trim().isNotEmpty)
+                sub.excludeRegex.trim(),
+              if (targetSub != null &&
+                  targetSub.id != sub?.id &&
+                  targetSub.excludeRegex.trim().isNotEmpty)
+                targetSub.excludeRegex.trim(),
+            ];
       if (exCountries.isEmpty &&
           exProtocols.isEmpty &&
           incRegexes.isEmpty &&
@@ -3440,6 +3784,11 @@ class RuntimeConfig {
   }) {
     final effectiveFakeIp = dns.fakeIp && !suppressFakeIp;
     final enabledSets = ruleSets.where((set) => set.enabled).toList(growable: false);
+    final effectiveAllSubs = allSubscriptions.isNotEmpty ? allSubscriptions : subscriptions;
+    final subById = <String, SubscriptionEntry>{
+      for (final s in effectiveAllSubs)
+        if (s.id.isNotEmpty) s.id: s,
+    };
     final isAutoGroup = routingMode != RoutingMode.desync &&
         (profile.type == 'urltest' || profile.id.startsWith('auto:'));
     final autoCandidates = isAutoGroup
@@ -3447,7 +3796,7 @@ class RuntimeConfig {
             profile,
             extraProfiles,
             activeNetworkType: activeNetworkType,
-            subscriptions: allSubscriptions.isNotEmpty ? allSubscriptions : subscriptions,
+            subscriptions: effectiveAllSubs,
             balancer: balancer,
           )
         : const <Profile>[];
@@ -3494,7 +3843,11 @@ class RuntimeConfig {
       final isEp = p.isEndpoint;
       if (!isEp && dedicatedOutbounds.containsKey(tag)) return;
       if (isEp && dedicatedEndpoints.containsKey(tag)) return;
-      final node = p.toOutbound(tag: tag, filesDir: filesDir);
+      final node = p.toOutbound(
+        tag: tag,
+        filesDir: filesDir,
+        subscription: subById[p.subscriptionId],
+      );
       if (p.extra['chain_outbounds'] is List &&
           (p.extra['chain_outbounds'] as List).isNotEmpty) {
         final rawHops = p.extra['chain_outbounds'] as List;
@@ -4151,7 +4504,11 @@ class RuntimeConfig {
     final isDetourEp = hasDetour && detourProfile!.isEndpoint;
 
     Map<String, dynamic> buildMainProfileOutbound({String tag = 'proxy'}) {
-      final out = profile.toOutbound(tag: tag, filesDir: filesDir);
+      final out = profile.toOutbound(
+        tag: tag,
+        filesDir: filesDir,
+        subscription: subById[profile.subscriptionId],
+      );
       if (hasDetour) {
         out['detour'] = 'detour-proxy';
       }
@@ -4159,7 +4516,11 @@ class RuntimeConfig {
     }
 
     Map<String, dynamic> buildMainProfileEndpoint({String tag = 'proxy'}) {
-      final ep = profile.toOutbound(tag: tag, filesDir: filesDir);
+      final ep = profile.toOutbound(
+        tag: tag,
+        filesDir: filesDir,
+        subscription: subById[profile.subscriptionId],
+      );
       if (hasDetour && profile.type == 'wireguard') {
         ep['detour'] = 'detour-proxy';
       }
@@ -4188,7 +4549,11 @@ class RuntimeConfig {
         final cand = autoCandidates[i];
         final memberTag = 'auto-srv-$i';
         final isEpCand = cand.isEndpoint;
-        final node = cand.toOutbound(tag: memberTag, filesDir: filesDir);
+        final node = cand.toOutbound(
+          tag: memberTag,
+          filesDir: filesDir,
+          subscription: subById[cand.subscriptionId],
+        );
         final nodeInsertIdx = autoMemberOutbounds.length;
         if (cand.extra['chain_outbounds'] is List &&
             (cand.extra['chain_outbounds'] as List).isNotEmpty) {
@@ -4236,7 +4601,12 @@ class RuntimeConfig {
     final endpoints = <Map<String, dynamic>>[
       if (autoMemberTags.isEmpty && subTags.isEmpty && isMainEp) buildMainProfileEndpoint(),
       if (autoMemberTags.isEmpty && subTags.isNotEmpty && isMainEp) buildMainProfileEndpoint(tag: 'profile'),
-      if (isDetourEp) detourProfile!.toOutbound(tag: 'detour-proxy', filesDir: filesDir),
+      if (isDetourEp)
+        detourProfile!.toOutbound(
+          tag: 'detour-proxy',
+          filesDir: filesDir,
+          subscription: subById[detourProfile!.subscriptionId],
+        ),
       ...autoMemberEndpoints,
       ...chainEndpoints,
       ...dedicatedEndpoints.values,
@@ -4274,7 +4644,12 @@ class RuntimeConfig {
         },
       if (autoMemberTags.isEmpty && subTags.isNotEmpty && hasStatic && !isMainEp)
         buildMainProfileOutbound(tag: 'profile'),
-      if (hasDetour && !isDetourEp) detourProfile!.toOutbound(tag: 'detour-proxy', filesDir: filesDir),
+      if (hasDetour && !isDetourEp)
+        detourProfile!.toOutbound(
+          tag: 'detour-proxy',
+          filesDir: filesDir,
+          subscription: subById[detourProfile!.subscriptionId],
+        ),
       ...chainOutbounds,
       ...dedicatedOutbounds.values,
       {'type': 'direct', 'tag': 'direct'},

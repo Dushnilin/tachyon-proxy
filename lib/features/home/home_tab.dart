@@ -16,7 +16,7 @@ import '../../core/services/privacy_mask.dart';
 import '../connections/connections_screen.dart';
 import '../diagnostics/diagnostics_screen.dart';
 import '../profiles/profiles_tab.dart'
-    show MultiServiceBalancerCard, showBalancerSettingsSheet;
+    show MultiServiceBalancerCard, showBalancerSettingsSheet, showFptnTokenDialog;
 import '../profiles/tv_receive_dialog.dart';
 
 /// Главный экран: состояние туннеля и его включение.
@@ -43,7 +43,8 @@ class _HomeTabState extends State<HomeTab> {
     if (q.isEmpty) return base;
     return base
         .where((p) =>
-            p.name.toLowerCase().contains(q) ||
+            p.displayName.toLowerCase().contains(q) ||
+            (p.detectedCountry?.$3.toLowerCase().contains(q) ?? false) ||
             p.server.toLowerCase().contains(q) ||
             p.type.toLowerCase().contains(q))
         .toList(growable: false);
@@ -443,7 +444,7 @@ class _HomeTabState extends State<HomeTab> {
                       context,
                       controller,
                       sub,
-                      rawCount: rawSubProfiles.length,
+                      rawCount: controller.effectiveProfilesForSubscription(sub).length,
                       hasVisibleServers: rawSubProfiles.isNotEmpty,
                       isCollapsed: true,
                       dragHandle: ReorderableDragStartListener(
@@ -501,7 +502,7 @@ class _HomeTabState extends State<HomeTab> {
                               context,
                               controller,
                               sub,
-                              rawCount: rawSubProfiles.length,
+                              rawCount: controller.effectiveProfilesForSubscription(sub).length,
                               hasVisibleServers: subProfiles.isNotEmpty,
                               isCollapsed: true,
                             ),
@@ -537,7 +538,7 @@ class _HomeTabState extends State<HomeTab> {
                     context,
                     controller,
                     sub,
-                    rawCount: rawSubProfiles.length,
+                    rawCount: controller.effectiveProfilesForSubscription(sub).length,
                     hasVisibleServers: subProfiles.isNotEmpty,
                     isCollapsed: isCollapsed,
                     dragHandle: dragHandle,
@@ -578,7 +579,7 @@ class _HomeTabState extends State<HomeTab> {
                 context,
                 controller,
                 sub,
-                rawCount: rawSubProfiles.length,
+                rawCount: controller.effectiveProfilesForSubscription(sub).length,
                 hasVisibleServers: subProfiles.isNotEmpty,
                 isCollapsed: isCollapsed,
               );
@@ -761,13 +762,44 @@ class _HomeTabState extends State<HomeTab> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w600,
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
                               ),
+                            ),
+                            if (sub.isFptnToken) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: tokens.accent.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(3),
+                                  border: Border.all(
+                                    color: tokens.accent.withValues(alpha: 0.4),
+                                  ),
+                                ),
+                                child: Text(
+                                  'FPTN · ${Profile.fptnObfuscationShortLabel(sub.fptnObfuscation)}',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w700,
+                                    fontFamily: 'monospace',
+                                    color: tokens.accent,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                         Text(
                           rawCount == 0
@@ -814,17 +846,26 @@ class _HomeTabState extends State<HomeTab> {
                   ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
-                    tooltip: 'Обновить подписку',
-                    icon: controller.loadingSubscription
+                    tooltip: sub.isFptnToken ? 'Настройки FPTN' : 'Обновить подписку',
+                    icon: controller.loadingSubscription && !sub.isFptnToken
                         ? const SizedBox(
                             width: 14,
                             height: 14,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.sync, size: 18),
+                        : Icon(sub.isFptnToken ? Icons.tune_rounded : Icons.sync, size: 18),
                     onPressed: controller.loadingSubscription
                         ? null
                         : () async {
+                            if (sub.isFptnToken) {
+                              await showFptnTokenDialog(
+                                context,
+                                controller,
+                                sub.url,
+                                existingSub: sub,
+                              );
+                              return;
+                            }
                             final count = await controller.fetchSubscription(sub.id);
                             if (!context.mounted) return;
                             final msg = count > 0
@@ -2139,7 +2180,7 @@ class _ProfileCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: Space.md),
-          Text(profile.name, style: Theme.of(context).textTheme.titleMedium),
+          Text(profile.displayName, style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: Space.xs),
           Row(
             children: [
@@ -2147,7 +2188,11 @@ class _ProfileCard extends StatelessWidget {
                 child: Text(
                   isAutoBalancer
                       ? '${balancerMode.title} · ${balancerMode.subtitle}'
-                      : profile.fullTransportLabel,
+                      : profile.transportLabelFor(
+                          subscription: controller.settings.subscriptions
+                              .where((s) => s.id == profile.subscriptionId)
+                              .firstOrNull,
+                        ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -2416,7 +2461,7 @@ class _DashboardServerTile extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  profile.name,
+                  profile.displayName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
@@ -2425,7 +2470,11 @@ class _DashboardServerTile extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  profile.displayMetaLine,
+                  profile.displayMetaLineFor(
+                    subscription: controller.settings.subscriptions
+                        .where((s) => s.id == profile.subscriptionId)
+                        .firstOrNull,
+                  ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(

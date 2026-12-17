@@ -3,9 +3,11 @@ import 'package:flutter/material.dart';
 import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
+import '../../app/widgets/route_target_picker.dart';
 import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
+import '../profiles/profiles_tab.dart' show showCombinedGroupDialog;
 
 /// Экран правил: режим маршрутизации, свои правила и списки из каталога.
 class RulesTab extends StatefulWidget {
@@ -635,19 +637,21 @@ class _RulesTabState extends State<RulesTab> {
                         value: 'block',
                         child: Text('Блокировать'),
                       ),
-                      for (final sub in controller.settings.subscriptions)
+                      for (final sub in controller.settings.visibleSubscriptions)
                         DropdownMenuItem(
                           value: 'sub:${sub.id}',
                           child: Text(
-                            'Подписка: ${sub.name.isNotEmpty ? sub.name : sub.url}',
+                            '${sub.isCombinedGroup ? 'Группа' : 'Подписка'} (URLTest): '
+                            '${sub.name.isNotEmpty ? sub.name : sub.url} '
+                            '(${controller.effectiveProfilesForSubscription(sub, fallbackToAll: !sub.isCombinedGroup).length} серв.)',
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                      for (final p in controller.sortProfiles(controller.settings.profiles))
+                      for (final p in controller.sortProfiles(controller.settings.visibleProfiles))
                         DropdownMenuItem(
                           value: 'profile:${p.id}',
                           child: Text(
-                            'Сервер: ${p.name}',
+                            'Сервер: ${p.displayName}',
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
@@ -836,11 +840,12 @@ class _CustomRulesSection extends StatelessWidget {
                 FocusableTap(
                   borderRadius: BorderRadius.circular(Radii.tag),
                   focusBorderColor: _colorFor(tokens, r.action),
-                  onTap: () => _showRouteTargetPickerSheet(
+                  onTap: () => showRouteTargetPickerSheet(
                     context,
                     controller: controller,
                     title: r.value,
                     currentAction: r.action,
+                    onCreateGroup: () => showCombinedGroupDialog(context, controller),
                     onSelected: (next) => controller.setCustomRuleAction(r.id, next),
                   ),
                   child: Container(
@@ -855,7 +860,7 @@ class _CustomRulesSection extends StatelessWidget {
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 130),
                       child: Text(
-                        _resolvePinnedTargetLabel(controller, r.action) ??
+                        resolveRouteTargetLabel(controller, r.action) ??
                             _labels[r.action] ??
                             'Туннель',
                         maxLines: 1,
@@ -925,7 +930,7 @@ class _ServiceRoutesSection extends StatelessWidget {
           Builder(
             builder: (context) {
               final currentRoute = routes[service.id] ?? 'off';
-              final pinnedLabel = _resolvePinnedTargetLabel(controller, currentRoute);
+              final pinnedLabel = resolveRouteTargetLabel(controller, currentRoute);
               final isCustomTarget = pinnedLabel != null;
 
               return HairlineCard(
@@ -946,11 +951,13 @@ class _ServiceRoutesSection extends StatelessWidget {
                         if (hasTargets && service.id != 'ru' && service.id != 'lan')
                           FocusableTap(
                             borderRadius: BorderRadius.circular(6),
-                            onTap: () => _showRouteTargetPickerSheet(
+                            onTap: () => showRouteTargetPickerSheet(
                               context,
                               controller: controller,
                               title: service.title,
                               currentAction: currentRoute,
+                              onCreateGroup: () =>
+                                  showCombinedGroupDialog(context, controller),
                               onSelected: (next) =>
                                   controller.setServiceRoute(service.id, next),
                             ),
@@ -1791,7 +1798,7 @@ class _DetourChainCard extends StatelessWidget {
                       ? Icons.radio_button_checked
                       : Icons.radio_button_off,
                 ),
-                title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                title: Text(p.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
                 subtitle: Text('${p.fullTransportLabel} · ${p.server}:${p.port}'),
                 selected: p.id == currentId,
                 onTap: () {
@@ -1822,17 +1829,18 @@ class _RuleSetTargetChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     final current = set.action.isEmpty ? 'proxy' : set.action;
-    final pinnedLabel = _resolvePinnedTargetLabel(controller, current);
+    final pinnedLabel = resolveRouteTargetLabel(controller, current);
     final isPinned = pinnedLabel != null;
 
     return FocusableTap(
       borderRadius: BorderRadius.circular(Radii.tag),
       focusBorderColor: isPinned ? tokens.accent : tokens.muted,
-      onTap: () => _showRouteTargetPickerSheet(
+      onTap: () => showRouteTargetPickerSheet(
         context,
         controller: controller,
         title: shortTitle,
         currentAction: current,
+        onCreateGroup: () => showCombinedGroupDialog(context, controller),
         onSelected: (next) => controller.setRuleSetAction(set.id, next),
       ),
       child: Container(
@@ -1873,205 +1881,6 @@ class _RuleSetTargetChip extends StatelessWidget {
       ),
     );
   }
-}
-
-String? _resolvePinnedTargetLabel(AppController controller, String action) {
-  if (action.startsWith('sub:')) {
-    final subId = action.substring('sub:'.length).trim();
-    final sub = controller.settings.subscriptions
-        .where((s) => s.id == subId)
-        .firstOrNull;
-    if (sub != null) {
-      return sub.name.isNotEmpty ? sub.name : sub.url;
-    }
-    return 'Подписка';
-  }
-  if (action.startsWith('profile:')) {
-    final profId = action.substring('profile:'.length).trim();
-    final prof = controller.settings.profiles
-        .where((p) => p.id == profId)
-        .firstOrNull;
-    if (prof != null) {
-      return prof.name.isNotEmpty ? prof.name : '${prof.server}:${prof.port}';
-    }
-    return 'Сервер';
-  }
-  return null;
-}
-
-Future<void> _showRouteTargetPickerSheet(
-  BuildContext context, {
-  required AppController controller,
-  required String title,
-  required String currentAction,
-  required ValueChanged<String> onSelected,
-}) async {
-  final subs = controller.settings.subscriptions;
-  final profiles = controller.sortProfiles(controller.settings.profiles);
-  final tokens = context.tokens;
-
-  await showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (ctx) => SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(ctx).height * 0.78,
-        ),
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.lg),
-          children: [
-            Text(
-              'Маршрут: $title',
-              style: Theme.of(ctx).textTheme.titleMedium,
-            ),
-            const SizedBox(height: Space.xs),
-            Text(
-              'Выберите режим маршрутизации, подписку (автовыбор внутри группы) или конкретный сервер.',
-              style: Theme.of(ctx).textTheme.bodySmall,
-            ),
-            const SizedBox(height: Space.md),
-            ListTile(
-              dense: true,
-              leading: Icon(
-                currentAction == 'proxy' || currentAction.isEmpty
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off,
-                color: tokens.accent,
-              ),
-              title: const Text('Через общий туннель (по умолчанию)'),
-              selected: currentAction == 'proxy' || currentAction.isEmpty,
-              onTap: () {
-                Navigator.pop(ctx);
-                onSelected('proxy');
-              },
-            ),
-            ListTile(
-              dense: true,
-              leading: Icon(
-                currentAction == 'direct'
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off,
-                color: tokens.success,
-              ),
-              title: const Text('Напрямую (мимо туннеля)'),
-              selected: currentAction == 'direct',
-              onTap: () {
-                Navigator.pop(ctx);
-                onSelected('direct');
-              },
-            ),
-            ListTile(
-              dense: true,
-              leading: Icon(
-                currentAction == 'desync'
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off,
-                color: tokens.warning,
-              ),
-              title: const Text('Пакетная десинхронизация (Desync)'),
-              selected: currentAction == 'desync',
-              onTap: () {
-                Navigator.pop(ctx);
-                onSelected('desync');
-              },
-            ),
-            ListTile(
-              dense: true,
-              leading: Icon(
-                currentAction == 'block'
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off,
-                color: tokens.danger,
-              ),
-              title: const Text('Блокировать'),
-              selected: currentAction == 'block',
-              onTap: () {
-                Navigator.pop(ctx);
-                onSelected('block');
-              },
-            ),
-            if (subs.isNotEmpty) ...[
-              const Hairline(),
-              Padding(
-                padding: const EdgeInsets.only(top: Space.sm, bottom: Space.xs),
-                child: Text(
-                  'Подписки и группы (автовыбор внутри подписки)',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: tokens.muted,
-                  ),
-                ),
-              ),
-              for (final sub in subs)
-                Builder(
-                  builder: (_) {
-                    final targetVal = 'sub:${sub.id}';
-                    final count =
-                        controller.settings.profilesForSubscription(sub.id).length;
-                    return ListTile(
-                      dense: true,
-                      leading: Icon(
-                        currentAction == targetVal
-                            ? Icons.radio_button_checked
-                            : Icons.radio_button_off,
-                        color: currentAction == targetVal ? tokens.accent : null,
-                      ),
-                      title: Text(
-                        sub.name.isNotEmpty ? sub.name : sub.url,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text('$count серверов · Автовыбор (URLTest)'),
-                      selected: currentAction == targetVal,
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        onSelected(targetVal);
-                      },
-                    );
-                  },
-                ),
-            ],
-            if (profiles.isNotEmpty) ...[
-              const Hairline(),
-              Padding(
-                padding: const EdgeInsets.only(top: Space.sm, bottom: Space.xs),
-                child: Text(
-                  'Отдельные серверы',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: tokens.muted,
-                  ),
-                ),
-              ),
-              for (final p in profiles)
-                ListTile(
-                  dense: true,
-                  leading: Icon(
-                    currentAction == 'profile:${p.id}'
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_off,
-                    color:
-                        currentAction == 'profile:${p.id}' ? tokens.accent : null,
-                  ),
-                  title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('${p.fullTransportLabel} · ${p.server}:${p.port}'),
-                  selected: currentAction == 'profile:${p.id}',
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    onSelected('profile:${p.id}');
-                  },
-                ),
-            ],
-          ],
-        ),
-      ),
-    ),
-  );
 }
 
 /// Циклический переключатель действия для списка правил: тап = следующий режим.

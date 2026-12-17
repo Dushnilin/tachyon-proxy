@@ -39,7 +39,8 @@ class _ProfilesTabState extends State<ProfilesTab> {
     if (q.isEmpty) return base;
     return base
         .where((p) =>
-            p.name.toLowerCase().contains(q) ||
+            p.displayName.toLowerCase().contains(q) ||
+            (p.detectedCountry?.$3.toLowerCase().contains(q) ?? false) ||
             p.server.toLowerCase().contains(q) ||
             p.type.toLowerCase().contains(q))
         .toList();
@@ -114,7 +115,7 @@ class _ProfilesTabState extends State<ProfilesTab> {
                   }
                 case 'merge_subs':
                   if (context.mounted) {
-                    await showCombinedGroupDialog(context, controller);
+                    await _openCreateGroupDialog(context, controller);
                   }
                 case 'tv_receive':
                   if (context.mounted) {
@@ -214,16 +215,15 @@ class _ProfilesTabState extends State<ProfilesTab> {
                       title: Text('Списки для Wi-Fi и Мобильной сети'),
                     ),
                   ),
-                if (subs.where((s) => !s.isCombinedGroup).length >= 2 ||
-                    (subs.any((s) => !s.isCombinedGroup) &&
-                        controller.settings.profilesForSubscription('').isNotEmpty))
+                if (subs.any((s) => !s.isCombinedGroup) ||
+                    controller.settings.profilesForSubscription('').length >= 2)
                   const PopupMenuItem(
                     value: 'merge_subs',
                     child: ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
                       leading: Icon(Icons.workspaces_outline, size: 20),
-                      title: Text('Объединить подписки в группу'),
+                      title: Text('Создать группу серверов (URLTest)'),
                     ),
                   ),
                 const PopupMenuItem(
@@ -393,9 +393,8 @@ class _ProfilesTabState extends State<ProfilesTab> {
                   controller: controller,
                   onTap: () => showNetworkListsSheet(context, controller),
                 ),
-                if (subs.where((s) => !s.isCombinedGroup).length >= 2 ||
-                    (subs.any((s) => !s.isCombinedGroup) &&
-                        standaloneProfiles.isNotEmpty)) ...[
+                if (subs.any((s) => !s.isCombinedGroup) ||
+                    standaloneProfiles.length >= 2) ...[
                   const SizedBox(height: Space.xs),
                   SizedBox(
                     width: double.infinity,
@@ -407,10 +406,10 @@ class _ProfilesTabState extends State<ProfilesTab> {
                           vertical: 8,
                         ),
                       ),
-                      onPressed: () => showCombinedGroupDialog(context, controller),
+                      onPressed: () => _openCreateGroupDialog(context, controller),
                       icon: const Icon(Icons.workspaces_outline, size: 16),
                       label: const Text(
-                        'Объединить подписки в группу',
+                        'Создать группу серверов (URLTest)',
                         style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                       ),
                     ),
@@ -485,6 +484,13 @@ class _ProfilesTabState extends State<ProfilesTab> {
                     existingSub: sub,
                   )
                 : _showEditSubDialog(context, controller, sub)),
+        onCreateSubGroup: sub.isCombinedGroup
+            ? null
+            : () => _openCreateGroupDialog(
+                  context,
+                  controller,
+                  preselectedSubId: sub.id,
+                ),
       );
     }
 
@@ -1073,16 +1079,38 @@ class _ProfilesTabState extends State<ProfilesTab> {
                             fileName: fileName,
                           );
                           if (!rootContext.mounted) return;
-                          final msg = switch (added) {
-                            -1 => 'Подписка из файла добавлена — серверы загружены',
-                            0 => controller.lastError.isNotEmpty
-                                ? controller.lastError
-                                : 'Не удалось распознать формат файла',
-                            _ => 'Импортировано из файла «$fileName»: $added',
-                          };
-                          ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
-                            SnackBar(content: Text(msg)),
-                          );
+                          final dupId = controller.lastDuplicateSubscriptionId;
+                          if (added == -1 && dupId != null) {
+                            ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
+                              SnackBar(
+                                content: const Text(
+                                  'Подписка уже добавлена (список обновлён). Для разных фильтров создайте группу серверов.',
+                                ),
+                                action: SnackBarAction(
+                                  label: 'Создать группу',
+                                  onPressed: () {
+                                    if (!rootContext.mounted) return;
+                                    _openCreateGroupDialog(
+                                      rootContext,
+                                      controller,
+                                      preselectedSubId: dupId,
+                                    );
+                                  },
+                                ),
+                              ),
+                            );
+                          } else {
+                            final msg = switch (added) {
+                              -1 => 'Подписка из файла добавлена — серверы загружены',
+                              0 => controller.lastError.isNotEmpty
+                                  ? controller.lastError
+                                  : 'Не удалось распознать формат файла',
+                              _ => 'Импортировано из файла «$fileName»: $added',
+                            };
+                            ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
+                              SnackBar(content: Text(msg)),
+                            );
+                          }
                         },
                         icon: const Icon(Icons.folder_open_rounded, size: 18),
                         label: const Text('Выбрать файл (.conf / .fptn / .json)'),
@@ -1154,18 +1182,40 @@ class _ProfilesTabState extends State<ProfilesTab> {
                     final added = await controller.importProfiles(value);
                     if (!rootContext.mounted) return;
 
-                    final msg = switch (added) {
-                      -1 => 'Подписка добавлена — профили загружены',
-                      0 => controller.lastError.isNotEmpty
-                          ? controller.lastError
-                          : 'Ничего не распознано',
-                      _ => isFptn
-                          ? 'Группа FPTN обновлена: $added серверов'
-                          : 'Добавлено профилей: $added',
-                    };
-                    ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
-                      SnackBar(content: Text(msg)),
-                    );
+                    final dupId = controller.lastDuplicateSubscriptionId;
+                    if (added == -1 && dupId != null) {
+                      ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
+                        SnackBar(
+                          content: const Text(
+                            'Подписка уже добавлена (список обновлён). Для разных фильтров создайте группу серверов.',
+                          ),
+                          action: SnackBarAction(
+                            label: 'Создать группу',
+                            onPressed: () {
+                              if (!rootContext.mounted) return;
+                              _openCreateGroupDialog(
+                                rootContext,
+                                controller,
+                                preselectedSubId: dupId,
+                              );
+                            },
+                          ),
+                        ),
+                      );
+                    } else {
+                      final msg = switch (added) {
+                        -1 => 'Подписка добавлена — профили загружены',
+                        0 => controller.lastError.isNotEmpty
+                            ? controller.lastError
+                            : 'Ничего не распознано',
+                        _ => isFptn
+                            ? 'Группа FPTN обновлена: $added серверов'
+                            : 'Добавлено профилей: $added',
+                      };
+                      ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
+                        SnackBar(content: Text(msg)),
+                      );
+                    }
                   },
                   child: Text(isFptn ? 'Импортировать все' : 'Импортировать'),
                 ),
@@ -1484,6 +1534,35 @@ class _ProfilesTabState extends State<ProfilesTab> {
       text: (edit?.extra['table_type'] ?? 'prefer_ascii').toString(),
     );
 
+    // FPTN
+    final rawFptnObf = (edit?.extra['obfuscation'] ?? edit?.extra['bypass_method'] ?? '')
+        .toString()
+        .trim();
+    var fptnObfuscation = Profile.fptnObfuscationOptions.any((o) => o.$1 == rawFptnObf)
+        ? rawFptnObf
+        : (rawFptnObf.isEmpty ? '' : 'tls');
+    final fptnSniCtrl = TextEditingController(
+      text: (edit?.extra['sni'] ?? edit?.sni ?? '').toString(),
+    );
+    final fptnMd5Ctrl = TextEditingController(
+      text: (edit?.extra['md5_fingerprint'] ?? '').toString(),
+    );
+    final fptnMtuCtrl = TextEditingController(
+      text: (edit?.extra['mtu'] ?? '').toString(),
+    );
+    var fptnNetwork = () {
+      final raw = edit?.extra['network_list'];
+      if (raw is String) {
+        final v = raw.trim().toLowerCase();
+        if (v == 'tcp' || v == 'udp') return v;
+      } else if (raw is List) {
+        final set = raw.map((e) => e.toString().trim().toLowerCase()).toSet();
+        if (set.contains('tcp') && !set.contains('udp')) return 'tcp';
+        if (set.contains('udp') && !set.contains('tcp')) return 'udp';
+      }
+      return '';
+    }();
+
     await showDialog<void>(
       context: context,
       builder: (dialogContext) {
@@ -1494,6 +1573,7 @@ class _ProfilesTabState extends State<ProfilesTab> {
               'wireguard',
               'openvpn-client',
               'tailscale',
+              'fptn',
               'wdtt',
               'shadowsocks',
               'socks',
@@ -2596,6 +2676,95 @@ class _ProfilesTabState extends State<ProfilesTab> {
                         ),
                         const SizedBox(height: Space.sm),
                       ],
+                      if (type == 'fptn') ...[
+                        DropdownButtonFormField<String>(
+                          isExpanded: true,
+                          initialValue: fptnObfuscation,
+                          decoration: const InputDecoration(
+                            labelText: 'Обфускация / Маскировка FPTN',
+                          ),
+                          items: [
+                            const DropdownMenuItem(
+                              value: '',
+                              child: Text('Как в подписке (по умолчанию)'),
+                            ),
+                            for (final opt in Profile.fptnObfuscationOptions)
+                              DropdownMenuItem(
+                                value: opt.$1,
+                                child: Text(opt.$2, overflow: TextOverflow.ellipsis),
+                              ),
+                          ],
+                          onChanged: (v) {
+                            setState(() {
+                              fptnObfuscation = v ?? '';
+                              if (Profile.isFptnRealityMode(fptnObfuscation) &&
+                                  fptnSniCtrl.text.trim().length < 4) {
+                                fptnSniCtrl.text = 'www.cloudflare.com';
+                              }
+                            });
+                          },
+                        ),
+                        const SizedBox(height: Space.sm),
+                        TextField(
+                          controller: fptnSniCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'SNI (домен маскировки)',
+                            hintText: 'Например: www.cloudflare.com или yandex.ru',
+                          ),
+                        ),
+                        if (Profile.isFptnRealityMode(fptnObfuscation)) ...[
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final preset in Profile.fptnRealitySniPresets)
+                                ActionChip(
+                                  label: Text(preset, style: const TextStyle(fontSize: 11)),
+                                  onPressed: () => setState(() => fptnSniCtrl.text = preset),
+                                ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: Space.sm),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: fptnMtuCtrl,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: 'MTU (опционально)',
+                                  hintText: '1400',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: Space.sm),
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                isExpanded: true,
+                                initialValue: fptnNetwork,
+                                decoration: const InputDecoration(labelText: 'Протоколы'),
+                                items: const [
+                                  DropdownMenuItem(value: '', child: Text('TCP + UDP')),
+                                  DropdownMenuItem(value: 'tcp', child: Text('Только TCP')),
+                                  DropdownMenuItem(value: 'udp', child: Text('Только UDP')),
+                                ],
+                                onChanged: (v) => setState(() => fptnNetwork = v ?? ''),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: Space.sm),
+                        TextField(
+                          controller: fptnMd5Ctrl,
+                          style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                          decoration: const InputDecoration(
+                            labelText: 'MD5-отпечаток сертификата (32 hex, опц.)',
+                          ),
+                        ),
+                        const SizedBox(height: Space.sm),
+                      ],
                       if (hasStreamTransport || hasTlsConfig)
                         Row(
                           children: [
@@ -3044,6 +3213,42 @@ class _ProfilesTabState extends State<ProfilesTab> {
                     if (type == 'sudoku' && sudokuTableType.text.trim().isNotEmpty) {
                       nextExtra['table_type'] = sudokuTableType.text.trim();
                     }
+                    if (type == 'fptn') {
+                      nextExtra
+                        ..remove('security')
+                        ..remove('fp')
+                        ..remove('tls')
+                        ..remove('transport')
+                        ..remove('bypass_method');
+                      if (fptnObfuscation.isNotEmpty) {
+                        nextExtra['obfuscation'] = fptnObfuscation;
+                      } else {
+                        nextExtra.remove('obfuscation');
+                      }
+                      final cleanSni = fptnSniCtrl.text.trim();
+                      if (cleanSni.isNotEmpty) {
+                        nextExtra['sni'] = cleanSni;
+                      } else {
+                        nextExtra.remove('sni');
+                      }
+                      final cleanMd5 = fptnMd5Ctrl.text.trim().toLowerCase();
+                      if (cleanMd5.isNotEmpty) {
+                        nextExtra['md5_fingerprint'] = cleanMd5;
+                      } else {
+                        nextExtra.remove('md5_fingerprint');
+                      }
+                      final mtuVal = int.tryParse(fptnMtuCtrl.text.trim());
+                      if (mtuVal != null && mtuVal >= 576 && mtuVal <= 1500) {
+                        nextExtra['mtu'] = mtuVal;
+                      } else {
+                        nextExtra.remove('mtu');
+                      }
+                      if (fptnNetwork == 'tcp' || fptnNetwork == 'udp') {
+                        nextExtra['network_list'] = [fptnNetwork];
+                      } else {
+                        nextExtra.remove('network_list');
+                      }
+                    }
                     if (type == 'vmess') {
                       nextExtra['vmess_security'] =
                           vmessSecurity.text.trim().isEmpty ? 'auto' : vmessSecurity.text.trim();
@@ -3188,7 +3393,7 @@ class _ProfilesTabState extends State<ProfilesTab> {
                       method: type == 'shadowsocks' ? method.text.trim() : '',
                       transport: resolvedTransport,
                       flow: flow.text.trim(),
-                      sni: sni.text.trim(),
+                      sni: type == 'fptn' ? fptnSniCtrl.text.trim() : sni.text.trim(),
                       publicKey: pbk.text.trim(),
                       shortId: sid.text.trim(),
                       subscriptionId: edit?.subscriptionId ?? '',
@@ -3250,6 +3455,10 @@ class _ProfilesTabState extends State<ProfilesTab> {
       awgId,
       awgIp,
       awgIb,
+      sudokuTableType,
+      fptnSniCtrl,
+      fptnMd5Ctrl,
+      fptnMtuCtrl,
     ]) {
       c.dispose();
     }
@@ -3330,7 +3539,7 @@ class _ProfileTile extends StatelessWidget {
                   children: [
                     Flexible(
                       child: Text(
-                        profile.name,
+                        profile.displayName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -3388,7 +3597,7 @@ class _ProfileTile extends StatelessWidget {
                 Text(
                   controller?.privacyMode == true
                       ? '${PrivacyMask.maskServer(profile.server)}:${profile.port}$telSuffix'
-                      : '${profile.displayMetaLine}$telSuffix',
+                      : '${profile.displayMetaLineFor(subscription: controller?.settings.subscriptions.where((s) => s.id == profile.subscriptionId).firstOrNull)}$telSuffix',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -4017,18 +4226,44 @@ Future<void> _showEditSubDialog(
   excludeRegexCtrl.dispose();
 }
 
-/// Диалог создания или редактирования объединённой группы из нескольких подписок (и/или отдельных серверов).
-Future<void> showCombinedGroupDialog(
+Future<void> _openCreateGroupDialog(
+  BuildContext context,
+  AppController controller, {
+  String? preselectedSubId,
+}) async {
+  final saved = await showCombinedGroupDialog(
+    context,
+    controller,
+    preselectedSubId: preselectedSubId,
+  );
+  if (saved == null || !context.mounted) return;
+  final count = controller
+      .effectiveProfilesForSubscription(saved, fallbackToAll: false)
+      .length;
+  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+    SnackBar(
+      content: Text('Группа «${saved.name}» создана ($count серв.)'),
+      action: SnackBarAction(
+        label: 'Выбрать',
+        onPressed: () => controller.selectProfile('auto:${saved.id}'),
+      ),
+    ),
+  );
+}
+
+/// Диалог создания или редактирования группы серверов (URLTest) с фильтрами или ручным выбором.
+Future<SubscriptionEntry?> showCombinedGroupDialog(
   BuildContext context,
   AppController controller, {
   SubscriptionEntry? existingGroup,
+  String? preselectedSubId,
 }) async {
   final sourceSubs = controller.settings.visibleSubscriptions
       .where((s) => !s.isCombinedGroup)
       .toList(growable: false);
   final standaloneProfiles = controller.settings.profilesForSubscription('');
   final nameCtrl = TextEditingController(
-    text: existingGroup?.name.isNotEmpty == true ? existingGroup!.name : 'Общая группа',
+    text: existingGroup?.name.isNotEmpty == true ? existingGroup!.name : 'Новая группа',
   );
   final countriesCtrl = TextEditingController(
     text: existingGroup?.excludedCountries.join(', ') ?? '',
@@ -4039,38 +4274,149 @@ Future<void> showCombinedGroupDialog(
   final excludeRegexCtrl = TextEditingController(
     text: existingGroup?.excludeRegex ?? '',
   );
+  final serverSearchCtrl = TextEditingController();
   var selectedScope = existingGroup?.networkScope ?? 'all';
+  var manualMode = existingGroup != null && existingGroup.selectedProfileIds.isNotEmpty;
+  var independentFilters = existingGroup?.independentFilters ?? true;
   final selectedExProtos = <String>{...?existingGroup?.excludedProtocols};
-  final selectedMembers = <String>{
-    if (existingGroup != null && existingGroup.mergedSubscriptionIds.isNotEmpty)
-      ...existingGroup.mergedSubscriptionIds
-    else ...[
-      for (final s in sourceSubs) s.id,
-      if (standaloneProfiles.isNotEmpty) '__standalone__',
-    ],
-  };
+  final manualSelectedIds = <String>{...?existingGroup?.selectedProfileIds};
 
-  await showDialog<void>(
+  final initialMembers = <String>{};
+  if (existingGroup != null) {
+    if (existingGroup.mergedSubscriptionIds.isNotEmpty) {
+      initialMembers.addAll(existingGroup.mergedSubscriptionIds);
+    } else if (existingGroup.selectedProfileIds.isNotEmpty) {
+      final wanted = existingGroup.selectedProfileIds.toSet();
+      for (final p in controller.settings.visibleProfiles) {
+        if (wanted.contains(p.id)) {
+          initialMembers.add(p.subscriptionId.isEmpty ? '__standalone__' : p.subscriptionId);
+        }
+      }
+    }
+  } else if (preselectedSubId != null && preselectedSubId.isNotEmpty) {
+    initialMembers.add(preselectedSubId);
+  }
+  if (initialMembers.isEmpty) {
+    for (final s in sourceSubs) {
+      initialMembers.add(s.id);
+    }
+    if (standaloneProfiles.isNotEmpty) {
+      initialMembers.add('__standalone__');
+    }
+  }
+  final selectedMembers = initialMembers;
+
+  List<Profile> buildSourcePool() {
+    final seen = <String>{};
+    final out = <Profile>[];
+    for (final m in selectedMembers) {
+      final key = m == '__standalone__' ? '' : m;
+      for (final p in controller.settings.profilesForSubscription(key)) {
+        if (p.server.isNotEmpty && p.type != 'urltest' && seen.add(p.id)) {
+          out.add(p);
+        }
+      }
+    }
+    return controller.sortProfiles(out);
+  }
+
+  List<Profile> filterPool(List<Profile> pool) {
+    final exCountries = countriesCtrl.text
+        .split(',')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final exProtos = selectedExProtos.toList(growable: false);
+    final incRx = includeRegexCtrl.text.trim();
+    final excRx = excludeRegexCtrl.text.trim();
+    final balancer = controller.settings.balancer;
+    final subById = {for (final s in sourceSubs) s.id: s};
+
+    return pool.where((p) {
+      final sub = subById[p.subscriptionId];
+      final effCountries = independentFilters
+          ? exCountries
+          : <String>[
+              ...balancer.excludedCountries,
+              if (sub != null) ...sub.excludedCountries,
+              ...exCountries,
+            ];
+      final effProtos = independentFilters
+          ? exProtos
+          : <String>[
+              ...balancer.excludedProtocols,
+              if (sub != null) ...sub.excludedProtocols,
+              ...exProtos,
+            ];
+      final effInc = independentFilters
+          ? <String>[if (incRx.isNotEmpty) incRx]
+          : <String>[
+              if (balancer.includeRegex.trim().isNotEmpty) balancer.includeRegex.trim(),
+              if (sub != null && sub.includeRegex.trim().isNotEmpty) sub.includeRegex.trim(),
+              if (incRx.isNotEmpty) incRx,
+            ];
+      final effExc = independentFilters
+          ? <String>[if (excRx.isNotEmpty) excRx]
+          : <String>[
+              if (balancer.excludeRegex.trim().isNotEmpty) balancer.excludeRegex.trim(),
+              if (sub != null && sub.excludeRegex.trim().isNotEmpty) sub.excludeRegex.trim(),
+              if (excRx.isNotEmpty) excRx,
+            ];
+      if (effCountries.isEmpty &&
+          effProtos.isEmpty &&
+          effInc.isEmpty &&
+          effExc.isEmpty) {
+        return true;
+      }
+      return BalancerSettings.matchesFilter(
+        p,
+        excludedProtocols: effProtos,
+        excludedCountries: effCountries,
+        includeRegexes: effInc,
+        excludeRegexes: effExc,
+      );
+    }).toList(growable: false);
+  }
+
+  final result = await showDialog<SubscriptionEntry>(
     context: context,
     builder: (dialogCtx) => StatefulBuilder(
       builder: (ctx, setStateDialog) {
         final tokens = ctx.tokens;
+        final sourcePool = buildSourcePool();
+        final filteredPreview = filterPool(sourcePool);
+        final poolIds = {for (final p in sourcePool) p.id};
+        final visibleManualIds = manualSelectedIds.intersection(poolIds);
+        final searchQ = serverSearchCtrl.text.trim().toLowerCase();
+        final visibleManualList = searchQ.isEmpty
+            ? sourcePool
+            : sourcePool
+                .where((p) =>
+                    p.displayName.toLowerCase().contains(searchQ) ||
+                    (p.detectedCountry?.$3.toLowerCase().contains(searchQ) ?? false) ||
+                    p.server.toLowerCase().contains(searchQ) ||
+                    p.type.toLowerCase().contains(searchQ))
+                .toList(growable: false);
+        final canSave = manualMode
+            ? visibleManualIds.isNotEmpty
+            : selectedMembers.isNotEmpty;
+
         return AlertDialog(
           title: Text(
             existingGroup == null
-                ? 'Объединить подписки в группу'
-                : 'Настроить объединённую группу',
+                ? 'Создать группу серверов (URLTest)'
+                : 'Настроить группу серверов',
           ),
           content: SizedBox(
-            width: 440,
+            width: 460,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Объединяет серверы из выбранных подписок в единую группу со своим автовыбором. '
-                    'Исходные подписки остаются на месте и продолжают работать как вместе, так и по отдельности.',
+                    'Группа собирает подвыборку серверов со своим автовыбором (URLTest). '
+                    'Её можно назначить на правила, приложения, Wi-Fi или мобильную сеть без дублирования подписки.',
                     style: Theme.of(ctx).textTheme.bodySmall?.copyWith(color: tokens.muted),
                   ),
                   const SizedBox(height: Space.md),
@@ -4078,14 +4424,14 @@ Future<void> showCombinedGroupDialog(
                     controller: nameCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Название группы',
-                      hintText: 'Например: Основной пул',
+                      hintText: 'Например: Нейросети или Только RU',
                     ),
                   ),
                   const SizedBox(height: Space.md),
                   Row(
                     children: [
                       Text(
-                        'Включить подписки (${selectedMembers.length})',
+                        'Источники (${selectedMembers.length})',
                         style: Theme.of(ctx).textTheme.titleSmall,
                       ),
                       const Spacer(),
@@ -4184,6 +4530,321 @@ Future<void> showCombinedGroupDialog(
                   ),
                   const SizedBox(height: Space.md),
                   Text(
+                    'Отбор серверов в группу',
+                    style: Theme.of(ctx).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: Space.xs),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        avatar: const Icon(Icons.filter_alt_outlined, size: 15),
+                        label: const Text('По фильтрам', style: TextStyle(fontSize: 12)),
+                        selected: !manualMode,
+                        onSelected: (_) => setStateDialog(() => manualMode = false),
+                      ),
+                      ChoiceChip(
+                        avatar: const Icon(Icons.checklist_rounded, size: 15),
+                        label: const Text('Вручную (галочками)', style: TextStyle(fontSize: 12)),
+                        selected: manualMode,
+                        onSelected: (_) => setStateDialog(() => manualMode = true),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: Space.sm),
+                  if (!manualMode) ...[
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: independentFilters,
+                      onChanged: (v) => setStateDialog(() => independentFilters = v),
+                      title: const Text(
+                        'Независимые фильтры группы',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(
+                        'Не наследовать глобальные исключения и фильтры подписки',
+                        style: TextStyle(fontSize: 11, color: tokens.muted),
+                      ),
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Text(
+                      'Исключить страны в этой группе',
+                      style: Theme.of(ctx).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final c in BalancerSettings.commonCountryFilters)
+                          Builder(
+                            builder: (_) {
+                              final currentTokens = countriesCtrl.text
+                                  .split(',')
+                                  .map((s) => s.trim())
+                                  .where((s) => s.isNotEmpty)
+                                  .toList();
+                              final isSelected = currentTokens.any(
+                                (x) => x.toUpperCase() == c.$1,
+                              );
+                              return FilterChip(
+                                label: Text(
+                                  '${c.$2} ${c.$1}',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                tooltip: c.$3,
+                                selected: isSelected,
+                                onSelected: (on) {
+                                  final next = currentTokens
+                                      .where((x) => x.toUpperCase() != c.$1)
+                                      .toList();
+                                  if (on) next.add(c.$1);
+                                  setStateDialog(() {
+                                    countriesCtrl.text = next.join(', ');
+                                  });
+                                },
+                              );
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.xs),
+                    TextField(
+                      controller: countriesCtrl,
+                      onChanged: (_) => setStateDialog(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Коды стран или ключевые слова (через запятую)',
+                        hintText: 'Например: RU, KZ, NL',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: Space.sm),
+                    Text(
+                      'Исключить протоколы',
+                      style: Theme.of(ctx).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final proto in BalancerSettings.commonProtocolFilters)
+                          FilterChip(
+                            label: Text(proto.$2, style: const TextStyle(fontSize: 11.5)),
+                            selected: selectedExProtos.contains(proto.$1),
+                            onSelected: (on) {
+                              setStateDialog(() {
+                                if (on) {
+                                  selectedExProtos.add(proto.$1);
+                                } else {
+                                  selectedExProtos.remove(proto.$1);
+                                }
+                              });
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.sm),
+                    Text(
+                      'Фильтр по названию или RegExp',
+                      style: Theme.of(ctx).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: Space.xs),
+                    TextField(
+                      controller: includeRegexCtrl,
+                      onChanged: (_) => setStateDialog(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Включить только совпадающие (RegExp / слово)',
+                        hintText: 'Например: ⭐|LTE|RU',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: Space.xs),
+                    TextField(
+                      controller: excludeRegexCtrl,
+                      onChanged: (_) => setStateDialog(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Исключить совпадающие (RegExp / слово)',
+                        hintText: 'Например: RU|резерв|тест',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: Space.sm),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(Space.sm),
+                      decoration: BoxDecoration(
+                        color: tokens.surface,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: filteredPreview.isEmpty && sourcePool.isNotEmpty
+                              ? tokens.warning
+                              : tokens.line,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Подходит серверов: ${filteredPreview.length} из ${sourcePool.length}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: filteredPreview.isEmpty && sourcePool.isNotEmpty
+                                        ? tokens.warning
+                                        : tokens.ink,
+                                  ),
+                                ),
+                              ),
+                              if (filteredPreview.isNotEmpty)
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                                  ),
+                                  onPressed: () {
+                                    setStateDialog(() {
+                                      manualSelectedIds
+                                        ..clear()
+                                        ..addAll(filteredPreview.map((p) => p.id));
+                                      manualMode = true;
+                                    });
+                                  },
+                                  child: const Text(
+                                    'Уточнить галочками',
+                                    style: TextStyle(fontSize: 11.5),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          if (filteredPreview.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              filteredPreview.take(6).map((p) => p.displayName).join(' · ') +
+                                  (filteredPreview.length > 6
+                                      ? ' · … ещё ${filteredPreview.length - 6}'
+                                      : ''),
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11, color: tokens.muted),
+                            ),
+                          ] else if (sourcePool.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              'По текущим фильтрам не найдено ни одного сервера — при запуске балансировщик откатится на весь список.',
+                              style: TextStyle(fontSize: 11, color: tokens.warning),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ] else ...[
+                    TextField(
+                      controller: serverSearchCtrl,
+                      onChanged: (_) => setStateDialog(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Поиск серверов',
+                        hintText: 'Название, страна, адрес...',
+                        prefixIcon: Icon(Icons.search, size: 18),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Row(
+                      children: [
+                        Text(
+                          'Выбрано: ${visibleManualIds.length} из ${sourcePool.length}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: visibleManualIds.isEmpty ? tokens.warning : tokens.muted,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton(
+                          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                          onPressed: visibleManualList.isEmpty
+                              ? null
+                              : () {
+                                  setStateDialog(() {
+                                    for (final p in visibleManualList) {
+                                      manualSelectedIds.add(p.id);
+                                    }
+                                  });
+                                },
+                          child: const Text('Выбрать видимые', style: TextStyle(fontSize: 11.5)),
+                        ),
+                        TextButton(
+                          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                          onPressed: visibleManualIds.isEmpty
+                              ? null
+                              : () => setStateDialog(() => manualSelectedIds.clear()),
+                          child: const Text('Снять все', style: TextStyle(fontSize: 11.5)),
+                        ),
+                      ],
+                    ),
+                    Container(
+                      constraints: const BoxConstraints(maxHeight: 240),
+                      decoration: BoxDecoration(
+                        color: tokens.surface,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: tokens.line),
+                      ),
+                      child: visibleManualList.isEmpty
+                          ? Padding(
+                              padding: const EdgeInsets.all(Space.md),
+                              child: Text(
+                                sourcePool.isEmpty
+                                    ? 'Выберите хотя бы один источник выше.'
+                                    : 'Ничего не найдено по запросу.',
+                                style: TextStyle(fontSize: 12, color: tokens.muted),
+                              ),
+                            )
+                          : ListView.builder(
+                              shrinkWrap: true,
+                              itemCount: visibleManualList.length,
+                              itemBuilder: (_, idx) {
+                                final p = visibleManualList[idx];
+                                final checked = manualSelectedIds.contains(p.id);
+                                final ping = controller.pingOf(p.id);
+                                final pingStr = ping != null && ping > 0 ? ' · $ping мс' : '';
+                                return CheckboxListTile(
+                                  dense: true,
+                                  controlAffinity: ListTileControlAffinity.leading,
+                                  value: checked,
+                                  onChanged: (on) {
+                                    setStateDialog(() {
+                                      if (on == true) {
+                                        manualSelectedIds.add(p.id);
+                                      } else {
+                                        manualSelectedIds.remove(p.id);
+                                      }
+                                    });
+                                  },
+                                  title: Text(
+                                    p.displayName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                                  ),
+                                  subtitle: Text(
+                                    '${p.fullTransportLabel} · ${p.server}:${p.port}$pingStr',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 10.5, color: tokens.muted),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                  const SizedBox(height: Space.md),
+                  Text(
                     'Сеть для этой группы',
                     style: Theme.of(ctx).textTheme.titleSmall,
                   ),
@@ -4205,107 +4866,6 @@ Future<void> showCombinedGroupDialog(
                         ),
                     ],
                   ),
-                  const SizedBox(height: Space.md),
-                  Text(
-                    'Исключить страны в этой группе',
-                    style: Theme.of(ctx).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: Space.xs),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final c in BalancerSettings.commonCountryFilters)
-                        Builder(
-                          builder: (_) {
-                            final currentTokens = countriesCtrl.text
-                                .split(',')
-                                .map((s) => s.trim())
-                                .where((s) => s.isNotEmpty)
-                                .toList();
-                            final isSelected = currentTokens.any(
-                              (x) => x.toUpperCase() == c.$1,
-                            );
-                            return FilterChip(
-                              label: Text(
-                                '${c.$2} ${c.$1}',
-                                style: const TextStyle(fontSize: 11.5),
-                              ),
-                              tooltip: c.$3,
-                              selected: isSelected,
-                              onSelected: (on) {
-                                final next = currentTokens
-                                    .where((x) => x.toUpperCase() != c.$1)
-                                    .toList();
-                                if (on) next.add(c.$1);
-                                setStateDialog(() {
-                                  countriesCtrl.text = next.join(', ');
-                                });
-                              },
-                            );
-                          },
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: Space.xs),
-                  TextField(
-                    controller: countriesCtrl,
-                    onChanged: (_) => setStateDialog(() {}),
-                    decoration: const InputDecoration(
-                      labelText: 'Коды стран или ключевые слова (через запятую)',
-                      hintText: 'Например: RU, KZ, NL',
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: Space.sm),
-                  Text(
-                    'Исключить протоколы',
-                    style: Theme.of(ctx).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: Space.xs),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final proto in BalancerSettings.commonProtocolFilters)
-                        FilterChip(
-                          label: Text(proto.$2, style: const TextStyle(fontSize: 11.5)),
-                          selected: selectedExProtos.contains(proto.$1),
-                          onSelected: (on) {
-                            setStateDialog(() {
-                              if (on) {
-                                selectedExProtos.add(proto.$1);
-                              } else {
-                                selectedExProtos.remove(proto.$1);
-                              }
-                            });
-                          },
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: Space.sm),
-                  Text(
-                    'Фильтр по регулярному выражению (RegExp)',
-                    style: Theme.of(ctx).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: Space.xs),
-                  TextField(
-                    controller: includeRegexCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Включить по регулярному выражению / слову',
-                      hintText: 'Например: LTE|Whitelist|МТС',
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: Space.xs),
-                  TextField(
-                    controller: excludeRegexCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Исключить по регулярному выражению',
-                      hintText: 'Например: резерв|тест|expired',
-                      isDense: true,
-                    ),
-                  ),
                 ],
               ),
             ),
@@ -4316,30 +4876,54 @@ Future<void> showCombinedGroupDialog(
               child: const Text('Отмена'),
             ),
             FilledButton(
-              onPressed: selectedMembers.isEmpty
+              onPressed: !canSave
                   ? null
                   : () async {
-                      final exCountries = countriesCtrl.text
-                          .split(',')
-                          .map((s) => s.trim())
-                          .where((s) => s.isNotEmpty)
-                          .toList(growable: false);
-                      final exProtos = selectedExProtos.toList(growable: false);
                       final groupName = nameCtrl.text.trim();
                       final members = selectedMembers.toList(growable: false);
-                      final incRx = includeRegexCtrl.text.trim();
-                      final excRx = excludeRegexCtrl.text.trim();
-                      Navigator.of(dialogCtx).pop();
-                      await controller.saveCombinedSubscriptionGroup(
-                        existingId: existingGroup?.id,
-                        name: groupName,
-                        memberIds: members,
-                        networkScope: selectedScope,
-                        excludedCountries: exCountries,
-                        excludedProtocols: exProtos,
-                        includeRegex: incRx,
-                        excludeRegex: excRx,
-                      );
+                      if (manualMode) {
+                        final chosenIds = sourcePool
+                            .where((p) => visibleManualIds.contains(p.id))
+                            .map((p) => p.id)
+                            .toList(growable: false);
+                        final saved = await controller.saveCombinedSubscriptionGroup(
+                          existingId: existingGroup?.id,
+                          name: groupName,
+                          memberIds: members,
+                          selectedProfileIds: chosenIds,
+                          networkScope: selectedScope,
+                          excludedCountries: const [],
+                          excludedProtocols: const [],
+                          includeRegex: '',
+                          excludeRegex: '',
+                          independentFilters: true,
+                          selectAfterCreate: false,
+                        );
+                        if (dialogCtx.mounted) Navigator.of(dialogCtx).pop(saved);
+                      } else {
+                        final exCountries = countriesCtrl.text
+                            .split(',')
+                            .map((s) => s.trim())
+                            .where((s) => s.isNotEmpty)
+                            .toList(growable: false);
+                        final exProtos = selectedExProtos.toList(growable: false);
+                        final incRx = includeRegexCtrl.text.trim();
+                        final excRx = excludeRegexCtrl.text.trim();
+                        final saved = await controller.saveCombinedSubscriptionGroup(
+                          existingId: existingGroup?.id,
+                          name: groupName,
+                          memberIds: members,
+                          selectedProfileIds: const [],
+                          networkScope: selectedScope,
+                          excludedCountries: exCountries,
+                          excludedProtocols: exProtos,
+                          includeRegex: incRx,
+                          excludeRegex: excRx,
+                          independentFilters: independentFilters,
+                          selectAfterCreate: false,
+                        );
+                        if (dialogCtx.mounted) Navigator.of(dialogCtx).pop(saved);
+                      }
                     },
               child: Text(existingGroup == null ? 'Создать группу' : 'Сохранить'),
             ),
@@ -4352,6 +4936,8 @@ Future<void> showCombinedGroupDialog(
   countriesCtrl.dispose();
   includeRegexCtrl.dispose();
   excludeRegexCtrl.dispose();
+  serverSearchCtrl.dispose();
+  return result;
 }
 
 /// Сворачиваемая карточка заголовка подписки с информацией о трафике и сроке действия.
@@ -4370,6 +4956,7 @@ class _CollapsibleSubCard extends StatelessWidget {
     required this.onPingAllSub,
     required this.onSelectProfile,
     required this.onEditSub,
+    this.onCreateSubGroup,
     this.dragHandle,
   });
 
@@ -4384,6 +4971,7 @@ class _CollapsibleSubCard extends StatelessWidget {
   final VoidCallback onRefreshSub;
   final VoidCallback onPingAllSub;
   final VoidCallback onEditSub;
+  final VoidCallback? onCreateSubGroup;
   final void Function(String id) onSelectProfile;
   final Widget? dragHandle;
 
@@ -4494,7 +5082,11 @@ class _CollapsibleSubCard extends StatelessWidget {
                                       ),
                                     ),
                                     child: Text(
-                                      'ГРУППА (${sub.mergedSubscriptionIds.length})',
+                                      sub.selectedProfileIds.isNotEmpty
+                                          ? 'ГРУППА · РУЧНОЙ (${sub.selectedProfileIds.length})'
+                                          : (sub.mergedSubscriptionIds.length > 1
+                                              ? 'ГРУППА (${sub.mergedSubscriptionIds.length})'
+                                              : 'ГРУППА · URLTEST'),
                                       style: TextStyle(
                                         fontSize: 9,
                                         fontWeight: FontWeight.w700,
@@ -4519,7 +5111,7 @@ class _CollapsibleSubCard extends StatelessWidget {
                                       ),
                                     ),
                                     child: Text(
-                                      'FPTN',
+                                      'FPTN · ${Profile.fptnObfuscationShortLabel(sub.fptnObfuscation)}',
                                       style: TextStyle(
                                         fontSize: 9,
                                         fontWeight: FontWeight.w700,
@@ -4577,8 +5169,7 @@ class _CollapsibleSubCard extends StatelessWidget {
                                     ),
                                   ),
                                 ],
-                                if (sub.excludedCountries.isNotEmpty ||
-                                    sub.excludedProtocols.isNotEmpty) ...[
+                                if (sub.activeFilterCount > 0) ...[
                                   const SizedBox(width: 6),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
@@ -4593,7 +5184,7 @@ class _CollapsibleSubCard extends StatelessWidget {
                                       ),
                                     ),
                                     child: Text(
-                                      'Фильтр (${sub.excludedCountries.length + sub.excludedProtocols.length})',
+                                      'Фильтр (${sub.activeFilterCount})',
                                       style: TextStyle(
                                         fontSize: 9,
                                         fontWeight: FontWeight.w700,
@@ -4715,12 +5306,12 @@ class _CollapsibleSubCard extends StatelessWidget {
                                   child: CircularProgressIndicator(strokeWidth: 1.8),
                                 )
                               : Icon(
-                                  sub.isFptnToken ? Icons.checklist_rounded : Icons.sync,
+                                  sub.isFptnToken ? Icons.tune_rounded : Icons.sync,
                                   size: 13,
                                 ),
                           label: Text(
                             sub.isFptnToken
-                                ? 'Токен / Серверы'
+                                ? 'Настройки FPTN'
                                 : (controller.loadingSubscription ? 'Обновление...' : 'Обновить'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -4757,11 +5348,24 @@ class _CollapsibleSubCard extends StatelessWidget {
                         ),
                         onPressed: controller.toggleSortByPing,
                       ),
+                      if (onCreateSubGroup != null)
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.all(4),
+                          constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                          tooltip: 'Создать группу (URLTest) из этой подписки',
+                          icon: const Icon(Icons.workspaces_outline, size: 17),
+                          onPressed: onCreateSubGroup,
+                        ),
                       IconButton(
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.all(4),
                         constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
-                        tooltip: 'Редактировать ссылку',
+                        tooltip: sub.isCombinedGroup
+                            ? 'Настроить группу'
+                            : (sub.isFptnToken
+                                ? 'Настроить подписку FPTN'
+                                : 'Редактировать ссылку'),
                         icon: const Icon(Icons.edit_outlined, size: 17),
                         onPressed: onEditSub,
                       ),
@@ -4769,7 +5373,9 @@ class _CollapsibleSubCard extends StatelessWidget {
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.all(4),
                         constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
-                        tooltip: 'Удалить подписку',
+                        tooltip: sub.isCombinedGroup
+                            ? 'Удалить группу'
+                            : 'Удалить подписку',
                         icon: Icon(
                           Icons.close_outlined,
                           size: 17,
@@ -4787,9 +5393,7 @@ class _CollapsibleSubCard extends StatelessWidget {
             if (profiles.isNotEmpty) ...[
               const Divider(height: Space.sm),
               _AutoBalancerTile(
-                title: sub.isFptnToken
-                    ? 'Балансировщик FPTN (автовыбор)'
-                    : 'Автовыбор (балансировщик)',
+                title: 'Автовыбор (балансировщик)',
                 selected: selectedId == 'auto:${sub.id}',
                 controller: controller,
                 onSelect: () => onSelectProfile('auto:${sub.id}'),
@@ -4838,7 +5442,8 @@ class _CollapsibleSubCard extends StatelessWidget {
   }
 }
 
-/// Диалог управления токеном FPTN: обновление токена, выбор отдельных серверов и объединение в балансировщик.
+/// Диалог управления подпиской FPTN: токен, протокольные настройки (обфускация/SNI/MTU/транспорт),
+/// фильтры стран и выбор отдельных серверов.
 Future<void> showFptnTokenDialog(
   BuildContext context,
   AppController controller,
@@ -4854,6 +5459,29 @@ Future<void> showFptnTokenDialog(
         : ((initialName != null && initialName.isNotEmpty) ? initialName : extractedName),
   );
   final tokenCtrl = TextEditingController(text: initialToken.trim());
+  final fptnSniCtrl = TextEditingController(text: existingSub?.fptnSni ?? '');
+  final fptnMtuCtrl = TextEditingController(
+    text: (existingSub != null && existingSub.fptnMtu > 0)
+        ? '${existingSub.fptnMtu}'
+        : '',
+  );
+  final countriesCtrl = TextEditingController(
+    text: existingSub?.excludedCountries.join(', ') ?? '',
+  );
+  final includeRegexCtrl = TextEditingController(
+    text: existingSub?.includeRegex ?? '',
+  );
+  final excludeRegexCtrl = TextEditingController(
+    text: existingSub?.excludeRegex ?? '',
+  );
+
+  final rawObf = existingSub?.fptnObfuscation.trim() ?? '';
+  var fptnObfuscation = Profile.fptnObfuscationOptions.any((o) => o.$1 == rawObf)
+      ? rawObf
+      : 'tls';
+  var fptnNetwork = (existingSub?.fptnNetwork == 'tcp' || existingSub?.fptnNetwork == 'udp')
+      ? existingSub!.fptnNetwork
+      : '';
   var selectedScope = existingSub?.networkScope ?? 'all';
   var selectBalancer = true;
 
@@ -4878,8 +5506,17 @@ Future<void> showFptnTokenDialog(
   }
 
   if (!context.mounted) {
-    nameCtrl.dispose();
-    tokenCtrl.dispose();
+    for (final c in [
+      nameCtrl,
+      tokenCtrl,
+      fptnSniCtrl,
+      fptnMtuCtrl,
+      countriesCtrl,
+      includeRegexCtrl,
+      excludeRegexCtrl,
+    ]) {
+      c.dispose();
+    }
     return;
   }
 
@@ -4889,6 +5526,10 @@ Future<void> showFptnTokenDialog(
       return StatefulBuilder(
         builder: (ctx, setStateDialog) {
           final tokens = ctx.tokens;
+          final hasFiltersInitially = existingSub != null &&
+              (existingSub.excludedCountries.isNotEmpty ||
+                  existingSub.includeRegex.trim().isNotEmpty ||
+                  existingSub.excludeRegex.trim().isNotEmpty);
 
           Future<void> reloadToken(String nextRaw, {String? fileTitle}) async {
             final trimmed = nextRaw.trim();
@@ -4915,7 +5556,7 @@ Future<void> showFptnTokenDialog(
 
           return AlertDialog(
             title: Text(
-              existingSub != null ? 'Группа FPTN и выбор серверов' : 'Импорт токена FPTN',
+              existingSub != null ? 'Настройки подписки FPTN' : 'Импорт токена FPTN',
             ),
             content: SizedBox(
               width: 460,
@@ -4925,15 +5566,15 @@ Future<void> showFptnTokenDialog(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Серверы из токена группируются в отдельную подписку FPTN с собственным балансировщиком. '
-                      'При вставке нового токена старые серверы заменяются автоматически.',
+                      'Серверы из токена работают как полноценная подписка со своим балансировщиком, '
+                      'выбором отдельных нод в группах и общими настройками протокола FPTN.',
                       style: TextStyle(fontSize: 12, color: tokens.muted),
                     ),
                     const SizedBox(height: Space.md),
                     TextField(
                       controller: nameCtrl,
                       decoration: const InputDecoration(
-                        labelText: 'Название группы FPTN',
+                        labelText: 'Название подписки FPTN',
                         hintText: 'FPTN',
                       ),
                     ),
@@ -4981,7 +5622,101 @@ Future<void> showFptnTokenDialog(
                     ),
                     const SizedBox(height: Space.md),
                     Text(
-                      'Сеть для группы FPTN',
+                      'Настройки протокола FPTN',
+                      style: Theme.of(ctx).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: Space.xs),
+                    DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: fptnObfuscation,
+                      decoration: const InputDecoration(
+                        labelText: 'Обфускация / Маскировка',
+                        isDense: true,
+                      ),
+                      items: [
+                        for (final opt in Profile.fptnObfuscationOptions)
+                          DropdownMenuItem(
+                            value: opt.$1,
+                            child: Text(opt.$2, overflow: TextOverflow.ellipsis),
+                          ),
+                      ],
+                      onChanged: (v) {
+                        setStateDialog(() {
+                          fptnObfuscation = v ?? 'tls';
+                          if (Profile.isFptnRealityMode(fptnObfuscation) &&
+                              fptnSniCtrl.text.trim().length < 4) {
+                            fptnSniCtrl.text = 'www.cloudflare.com';
+                          }
+                        });
+                      },
+                    ),
+                    const SizedBox(height: Space.xs),
+                    TextField(
+                      controller: fptnSniCtrl,
+                      onChanged: (_) => setStateDialog(() {}),
+                      decoration: InputDecoration(
+                        labelText: 'SNI (домен маскировки, опционально)',
+                        hintText: 'Например: www.cloudflare.com или yandex.ru',
+                        isDense: true,
+                        helperText: Profile.isFptnRealityMode(fptnObfuscation) &&
+                                (fptnSniCtrl.text.trim().isNotEmpty &&
+                                    (fptnSniCtrl.text.trim().length < 4 ||
+                                        fptnSniCtrl.text.trim().length > 64))
+                            ? 'Для Reality длина SNI должна быть от 4 до 64 символов'
+                            : null,
+                      ),
+                    ),
+                    if (Profile.isFptnRealityMode(fptnObfuscation)) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final preset in Profile.fptnRealitySniPresets)
+                            ActionChip(
+                              label: Text(preset, style: const TextStyle(fontSize: 11)),
+                              onPressed: () =>
+                                  setStateDialog(() => fptnSniCtrl.text = preset),
+                            ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: Space.xs),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: fptnMtuCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'MTU (опц.)',
+                              hintText: '1400',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: Space.sm),
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            isExpanded: true,
+                            initialValue: fptnNetwork,
+                            decoration: const InputDecoration(
+                              labelText: 'Протоколы',
+                              isDense: true,
+                            ),
+                            items: const [
+                              DropdownMenuItem(value: '', child: Text('TCP + UDP')),
+                              DropdownMenuItem(value: 'tcp', child: Text('Только TCP')),
+                              DropdownMenuItem(value: 'udp', child: Text('Только UDP')),
+                            ],
+                            onChanged: (v) => setStateDialog(() => fptnNetwork = v ?? ''),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.md),
+                    Text(
+                      'Сеть для подписки FPTN',
                       style: Theme.of(ctx).textTheme.titleSmall,
                     ),
                     const SizedBox(height: Space.xs),
@@ -5003,7 +5738,83 @@ Future<void> showFptnTokenDialog(
                           ),
                       ],
                     ),
-                    const SizedBox(height: Space.md),
+                    const SizedBox(height: Space.sm),
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      initiallyExpanded: hasFiltersInitially,
+                      title: Text(
+                        'Фильтры стран и RegExp',
+                        style: Theme.of(ctx).textTheme.titleSmall,
+                      ),
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final c in BalancerSettings.commonCountryFilters)
+                              Builder(
+                                builder: (_) {
+                                  final currentTokens = countriesCtrl.text
+                                      .split(',')
+                                      .map((s) => s.trim())
+                                      .where((s) => s.isNotEmpty)
+                                      .toList();
+                                  final isSelected = currentTokens.any(
+                                    (x) => x.toUpperCase() == c.$1,
+                                  );
+                                  return FilterChip(
+                                    label: Text(
+                                      '${c.$2} ${c.$1}',
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                    tooltip: c.$3,
+                                    selected: isSelected,
+                                    onSelected: (on) {
+                                      final next = currentTokens
+                                          .where((x) => x.toUpperCase() != c.$1)
+                                          .toList();
+                                      if (on) next.add(c.$1);
+                                      setStateDialog(() {
+                                        countriesCtrl.text = next.join(', ');
+                                      });
+                                    },
+                                  );
+                                },
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: Space.xs),
+                        TextField(
+                          controller: countriesCtrl,
+                          onChanged: (_) => setStateDialog(() {}),
+                          decoration: const InputDecoration(
+                            labelText: 'Исключить страны (через запятую)',
+                            hintText: 'Например: RU, KZ, NL',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: Space.xs),
+                        TextField(
+                          controller: includeRegexCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Включить по RegExp / слову',
+                            hintText: 'Например: DE|FI|NL',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: Space.xs),
+                        TextField(
+                          controller: excludeRegexCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Исключить по RegExp / слову',
+                            hintText: 'Например: резерв|тест',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: Space.xs),
+                      ],
+                    ),
+                    const SizedBox(height: Space.sm),
                     Row(
                       children: [
                         Expanded(
@@ -5067,6 +5878,11 @@ Future<void> showFptnTokenDialog(
                             final p = candidates[idx];
                             final key = AppController.fptnServerKey(p);
                             final checked = selectedKeys.contains(key);
+                            final countryName = p.detectedCountry?.$3;
+                            final subParts = <String>[
+                              if (countryName != null && countryName.isNotEmpty) countryName,
+                              '${p.server}:${p.port}',
+                            ];
                             return CheckboxListTile(
                               dense: true,
                               controlAffinity: ListTileControlAffinity.leading,
@@ -5081,7 +5897,7 @@ Future<void> showFptnTokenDialog(
                                 });
                               },
                               title: Text(
-                                p.name,
+                                p.displayName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -5090,7 +5906,7 @@ Future<void> showFptnTokenDialog(
                                 ),
                               ),
                               subtitle: Text(
-                                '${p.server}:${p.port}${p.sni.isNotEmpty ? " · SNI: ${p.sni}" : ""}',
+                                subParts.join(' · '),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -5132,6 +5948,15 @@ Future<void> showFptnTokenDialog(
                         final raw = tokenCtrl.text.trim();
                         final customTitle = nameCtrl.text.trim();
                         final keys = Set<String>.from(selectedKeys);
+                        final sniVal = fptnSniCtrl.text.trim();
+                        final mtuVal = int.tryParse(fptnMtuCtrl.text.trim()) ?? 0;
+                        final exCountries = countriesCtrl.text
+                            .split(',')
+                            .map((s) => s.trim())
+                            .where((s) => s.isNotEmpty)
+                            .toList(growable: false);
+                        final incRx = includeRegexCtrl.text.trim();
+                        final excRx = excludeRegexCtrl.text.trim();
                         Navigator.of(dialogCtx).pop();
                         final added = await controller.importFptnToken(
                           raw,
@@ -5139,6 +5964,13 @@ Future<void> showFptnTokenDialog(
                           selectedServerKeys: keys,
                           targetSubId: existingSub?.id,
                           networkScope: selectedScope,
+                          fptnObfuscation: fptnObfuscation,
+                          fptnSni: sniVal,
+                          fptnMtu: (mtuVal >= 576 && mtuVal <= 1500) ? mtuVal : 0,
+                          fptnNetwork: fptnNetwork,
+                          excludedCountries: exCountries,
+                          includeRegex: incRx,
+                          excludeRegex: excRx,
                           selectBalancer: selectBalancer,
                         );
                         if (!context.mounted) return;
@@ -5146,7 +5978,7 @@ Future<void> showFptnTokenDialog(
                           SnackBar(
                             content: Text(
                               added > 0
-                                  ? 'Группа FPTN обновлена: серверов в балансировщике — $added'
+                                  ? 'Подписка FPTN сохранена: серверов — $added'
                                   : (controller.lastError.isNotEmpty
                                       ? controller.lastError
                                       : 'Не удалось обновить токен FPTN'),
@@ -5156,8 +5988,8 @@ Future<void> showFptnTokenDialog(
                       },
                 child: Text(
                   existingSub != null
-                      ? 'Обновить (${selectedKeys.length})'
-                      : 'Добавить в группу (${selectedKeys.length})',
+                      ? 'Сохранить (${selectedKeys.length})'
+                      : 'Добавить (${selectedKeys.length})',
                 ),
               ),
             ],
@@ -5166,8 +5998,17 @@ Future<void> showFptnTokenDialog(
       );
     },
   );
-  nameCtrl.dispose();
-  tokenCtrl.dispose();
+  for (final c in [
+    nameCtrl,
+    tokenCtrl,
+    fptnSniCtrl,
+    fptnMtuCtrl,
+    countriesCtrl,
+    includeRegexCtrl,
+    excludeRegexCtrl,
+  ]) {
+    c.dispose();
+  }
 }
 
 /// Панель настройки нативного балансировщика tachyon-core 0.3.9.
@@ -6017,7 +6858,7 @@ String _resolveProfileTargetLabel(AppController controller, String id) {
     return 'Автовыбор (подписка)';
   }
   for (final p in controller.settings.visibleProfiles) {
-    if (p.id == id) return p.name;
+    if (p.id == id) return p.displayName;
   }
   return 'Не менять';
 }
@@ -6128,9 +6969,11 @@ Future<void> showNetworkListsSheet(
             for (final s in subs)
               (
                 'auto:${s.id}',
-                'Автовыбор: ${s.name.isNotEmpty ? s.name : (Uri.tryParse(s.url)?.host ?? s.url)}',
+                '${s.isCombinedGroup ? 'Группа' : 'Подписка'} (URLTest): '
+                    '${s.name.isNotEmpty ? s.name : (Uri.tryParse(s.url)?.host ?? s.url)} '
+                    '(${controller.effectiveProfilesForSubscription(s).length} серв.)',
               ),
-            for (final p in profiles) (p.id, 'Сервер: ${p.name}'),
+            for (final p in profiles) (p.id, 'Сервер: ${p.displayName}'),
           ];
 
           String safeValue(String raw) =>
@@ -6287,6 +7130,34 @@ Future<void> showNetworkListsSheet(
                                     if (ctx.mounted) setStateModal(() {});
                                   },
                                 ),
+                                if (subs.any((s) => !s.isCombinedGroup) ||
+                                    profiles.length >= 2) ...[
+                                  const SizedBox(height: Space.md),
+                                  SizedBox(
+                                    width: double.infinity,
+                                    child: OutlinedButton.icon(
+                                      style: OutlinedButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: Space.md,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      onPressed: () async {
+                                        await showCombinedGroupDialog(ctx, controller);
+                                        if (ctx.mounted) setStateModal(() {});
+                                      },
+                                      icon: const Icon(Icons.workspaces_outline, size: 16),
+                                      label: const Text(
+                                        'Создать группу серверов (URLTest)',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ],
                             ),
                           ),

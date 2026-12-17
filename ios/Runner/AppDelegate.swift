@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage
+import CryptoKit
 import Flutter
 import Network
 import NetworkExtension
@@ -20,10 +21,15 @@ import UniformTypeIdentifiers
     private var eventChannel: FlutterEventChannel?
     private var eventSink: FlutterEventSink?
 
+    private static let lastErrorDefaultsKey = "tachyon_last_tunnel_error"
+    private static let lastErrorFileName = "last_tunnel_error.txt"
+
     private var vpnManager: NETunnelProviderManager?
     private var currentServerName: String = ""
     private var currentProxyOnly: Bool = false
     private var lastTunnelError: String = ""
+    private var isRestartingTunnel: Bool = false
+    private var userInitiatedStop: Bool = false
     private var pendingLaunchLink: String?
     private var homeWifiModeEnabled: Bool = false
     private var trustedWifiSsidsList: [String] = []
@@ -555,6 +561,8 @@ import UniformTypeIdentifiers
     ) {
         currentServerName = serverName
         lastTunnelError = ""
+        userInitiatedStop = false
+        clearPersistedTunnelError()
 
         getOrCreateVpnManager { [weak self] manager, error in
             guard let self = self else { return }
@@ -667,9 +675,17 @@ import UniformTypeIdentifiers
                     }
 
                     let stopAndStart = {
+                        self.isRestartingTunnel = true
                         manager.connection.stopVPNTunnel()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            startAndMaybeSync()
+                        self.waitForTunnelDisconnect(connection: manager.connection, timeout: 8.0) { disconnected in
+                            self.isRestartingTunnel = false
+                            if disconnected {
+                                startAndMaybeSync()
+                            } else {
+                                let err = "Предыдущая сессия VPN не успела завершиться за 8 с"
+                                self.lastTunnelError = err
+                                result(err)
+                            }
                         }
                     }
 
@@ -701,8 +717,22 @@ import UniformTypeIdentifiers
                         } else {
                             sendReload()
                         }
-                    } else if manager.connection.status == .connected || manager.connection.status == .connecting {
+                    } else if manager.connection.status == .connected
+                        || manager.connection.status == .connecting
+                        || manager.connection.status == .reasserting {
                         stopAndStart()
+                    } else if manager.connection.status == .disconnecting {
+                        self.isRestartingTunnel = true
+                        self.waitForTunnelDisconnect(connection: manager.connection, timeout: 8.0) { disconnected in
+                            self.isRestartingTunnel = false
+                            if disconnected {
+                                startAndMaybeSync()
+                            } else {
+                                let err = "Предыдущая сессия VPN не успела завершиться за 8 с"
+                                self.lastTunnelError = err
+                                result(err)
+                            }
+                        }
                     } else {
                         startAndMaybeSync()
                     }
@@ -712,6 +742,9 @@ import UniformTypeIdentifiers
     }
 
     private func stopVpnTunnel(result: @escaping FlutterResult) {
+        userInitiatedStop = true
+        lastTunnelError = ""
+        clearPersistedTunnelError()
         if let manager = vpnManager {
             manager.connection.stopVPNTunnel()
             result(nil)
@@ -726,18 +759,46 @@ import UniformTypeIdentifiers
     private func queryCurrentStatus(result: @escaping FlutterResult) {
         let respond = { [weak self] (manager: NETunnelProviderManager?) in
             guard let self = self else { return }
-            let statusStr = Self.mapVpnStatus(manager?.connection.status ?? .disconnected)
-            if statusStr == "disconnected", let session = manager?.connection as? NETunnelProviderSession {
-                self.sendExtensionCommand(["cmd": "status"], session: session) { reply in
-                    let extErr = (reply?["error"] as? String) ?? self.lastTunnelError
-                    if !extErr.isEmpty {
-                        self.lastTunnelError = extErr
+            let connection = manager?.connection
+            let statusStr = Self.mapVpnStatus(connection?.status ?? .disconnected)
+            if statusStr == "disconnected" {
+                let finishDisconnected = {
+                    if self.userInitiatedStop || self.isRestartingTunnel {
+                        result([
+                            "status": "disconnected",
+                            "error": "",
+                            "server": self.currentServerName,
+                        ])
+                        return
                     }
-                    result([
-                        "status": extErr.isEmpty ? statusStr : "failed",
-                        "error": extErr,
-                        "server": self.currentServerName,
-                    ])
+                    self.resolveDisconnectError(connection: connection) { resolvedErr in
+                        if !resolvedErr.isEmpty {
+                            self.lastTunnelError = resolvedErr
+                        }
+                        result([
+                            "status": resolvedErr.isEmpty ? "disconnected" : "failed",
+                            "error": resolvedErr,
+                            "server": self.currentServerName,
+                        ])
+                    }
+                }
+                if let session = connection as? NETunnelProviderSession {
+                    self.sendExtensionCommand(["cmd": "status"], session: session) { reply in
+                        let extErr = ((reply?["error"] as? String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !extErr.isEmpty {
+                            self.lastTunnelError = extErr
+                            result([
+                                "status": "failed",
+                                "error": extErr,
+                                "server": self.currentServerName,
+                            ])
+                        } else {
+                            finishDisconnected()
+                        }
+                    }
+                } else {
+                    finishDisconnected()
                 }
             } else {
                 result([
@@ -800,18 +861,184 @@ import UniformTypeIdentifiers
     }
 
     @objc private func vpnStatusDidChange(_ notification: Notification) {
-        emitCurrentVpnState()
+        emitCurrentVpnState(notification.object as? NEVPNConnection)
     }
 
-    private func emitCurrentVpnState() {
+    private func emitCurrentVpnState(_ connectionOverride: NEVPNConnection? = nil) {
         guard let sink = eventSink else { return }
-        let status = vpnManager?.connection.status ?? .disconnected
-        let mapped = Self.mapVpnStatus(status)
-        sink([
-            "type": "state",
-            "status": mapped,
-            "error": lastTunnelError,
-        ])
+        let connection = connectionOverride ?? vpnManager?.connection
+        let status = connection?.status ?? .disconnected
+        if status == .connected {
+            userInitiatedStop = false
+            isRestartingTunnel = false
+            lastTunnelError = ""
+            clearPersistedTunnelError()
+            sink([
+                "type": "state",
+                "status": "connected",
+                "error": "",
+            ])
+            return
+        }
+        if status == .connecting || status == .reasserting {
+            userInitiatedStop = false
+            lastTunnelError = ""
+            clearPersistedTunnelError()
+            sink([
+                "type": "state",
+                "status": "connecting",
+                "error": "",
+            ])
+            return
+        }
+        if status == .disconnecting {
+            sink([
+                "type": "state",
+                "status": "disconnecting",
+                "error": "",
+            ])
+            return
+        }
+
+        if userInitiatedStop || isRestartingTunnel {
+            userInitiatedStop = false
+            sink([
+                "type": "state",
+                "status": "disconnected",
+                "error": "",
+            ])
+            return
+        }
+
+        resolveDisconnectError(connection: connection) { [weak self] resolvedErr in
+            guard let self = self, let currentSink = self.eventSink else { return }
+            let latestStatus = (connectionOverride ?? self.vpnManager?.connection)?.status ?? .disconnected
+            guard latestStatus == .disconnected || latestStatus == .invalid else { return }
+            if !resolvedErr.isEmpty {
+                self.lastTunnelError = resolvedErr
+                currentSink([
+                    "type": "state",
+                    "status": "failed",
+                    "error": resolvedErr,
+                ])
+            } else {
+                currentSink([
+                    "type": "state",
+                    "status": "disconnected",
+                    "error": "",
+                ])
+            }
+        }
+    }
+
+    private func waitForTunnelDisconnect(
+        connection: NEVPNConnection,
+        timeout: TimeInterval = 8.0,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let initial = connection.status
+        if initial == .disconnected || initial == .invalid {
+            completion(true)
+            return
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var finished = false
+        var observer: NSObjectProtocol?
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+
+        let finish: (Bool) -> Void = { ok in
+            guard !finished else { return }
+            finished = true
+            timer.cancel()
+            if let obs = observer {
+                NotificationCenter.default.removeObserver(obs)
+                observer = nil
+            }
+            completion(ok)
+        }
+
+        observer = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: connection,
+            queue: .main
+        ) { _ in
+            let cur = connection.status
+            if cur == .disconnected || cur == .invalid {
+                finish(true)
+            }
+        }
+
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler {
+            let cur = connection.status
+            if cur == .disconnected || cur == .invalid {
+                finish(true)
+            } else if Date() >= deadline {
+                finish(false)
+            }
+        }
+        timer.resume()
+    }
+
+    private func resolveDisconnectError(
+        connection: NEVPNConnection?,
+        completion: @escaping (String) -> Void
+    ) {
+        let persisted = readPersistedTunnelError()
+        if !persisted.isEmpty {
+            completion(persisted)
+            return
+        }
+        if !lastTunnelError.isEmpty {
+            completion(lastTunnelError)
+            return
+        }
+        if #available(iOS 16.0, *), let conn = connection {
+            conn.fetchLastDisconnectError { [weak self] error in
+                DispatchQueue.main.async {
+                    let recheckedPersisted = self?.readPersistedTunnelError() ?? ""
+                    if !recheckedPersisted.isEmpty {
+                        completion(recheckedPersisted)
+                        return
+                    }
+                    if let err = error {
+                        let desc = err.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !desc.isEmpty {
+                            completion(desc)
+                            return
+                        }
+                    }
+                    completion(self?.lastTunnelError ?? "")
+                }
+            }
+            return
+        }
+        completion("")
+    }
+
+    private func readPersistedTunnelError() -> String {
+        if let defaults = UserDefaults(suiteName: Self.appGroupId),
+           let saved = defaults.string(forKey: Self.lastErrorDefaultsKey)?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return saved
+        }
+        let errFile = workingDirectory.appendingPathComponent(Self.lastErrorFileName)
+        if let raw = try? String(contentsOf: errFile, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return ""
+    }
+
+    private func clearPersistedTunnelError() {
+        if let defaults = UserDefaults(suiteName: Self.appGroupId) {
+            defaults.removeObject(forKey: Self.lastErrorDefaultsKey)
+        }
+        let errFile = workingDirectory.appendingPathComponent(Self.lastErrorFileName)
+        try? FileManager.default.removeItem(at: errFile)
     }
 
     private static func mapVpnStatus(_ status: NEVPNStatus) -> String {
@@ -829,13 +1056,9 @@ import UniformTypeIdentifiers
         }
     }
 
-    private static func fnv1a64Hex(_ data: Data) -> String {
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in data {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100000001b3
-        }
-        return String(format: "%016llx", hash)
+    private static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func syncTrsFilesToExtension(
@@ -846,7 +1069,7 @@ import UniformTypeIdentifiers
     ) {
         let sortedEntries = trsFiles.sorted { $0.key < $1.key }
         var attempts = 0
-        let maxAttempts = 40
+        let maxAttempts = 100
 
         func pollExtensionReady() {
             attempts += 1
@@ -854,11 +1077,11 @@ import UniformTypeIdentifiers
                 if let reply = reply, let remoteFiles = reply["files"] as? [String: [String: Any]] {
                     var queue: [(String, Data)] = []
                     for (name, data) in sortedEntries {
-                        let localHash = Self.fnv1a64Hex(data)
+                        let localHash = Self.sha256Hex(data)
                         if let meta = remoteFiles[name],
-                           let remoteSize = (meta["size"] as? NSNumber)?.intValue,
+                           let remoteSize = (meta["size"] as? NSNumber)?.int64Value,
                            let remoteHash = meta["hash"] as? String,
-                           remoteSize == data.count,
+                           remoteSize == Int64(data.count),
                            remoteHash == localHash {
                             continue
                         }
@@ -872,7 +1095,12 @@ import UniformTypeIdentifiers
                         pollExtensionReady()
                     }
                 } else {
-                    completion("Расширение PacketTunnel iOS не ответило на синхронизацию списков .trs")
+                    let err = "Расширение PacketTunnel iOS не ответило на синхронизацию списков .trs"
+                    self.lastTunnelError = err
+                    if commitStart {
+                        session.stopVPNTunnel()
+                    }
+                    completion(err)
                 }
             }
         }
@@ -884,6 +1112,8 @@ import UniformTypeIdentifiers
                     self.sendExtensionCommand(["cmd": "trsCommit"], session: session) { reply in
                         if (reply?["ok"] as? Bool) == false {
                             let err = (reply?["error"] as? String) ?? "Не удалось запустить ядро после передачи списков .trs"
+                            self.lastTunnelError = err
+                            session.stopVPNTunnel()
                             completion(err)
                         } else {
                             completion(nil)
@@ -909,6 +1139,10 @@ import UniformTypeIdentifiers
             self.sendExtensionCommand(payload, session: session) { reply in
                 guard (reply?["ok"] as? Bool) == true else {
                     let err = (reply?["error"] as? String) ?? "Ошибка передачи списка \(name) в PacketTunnel"
+                    self.lastTunnelError = err
+                    if commitStart {
+                        session.stopVPNTunnel()
+                    }
                     completion(err)
                     return
                 }
@@ -1475,7 +1709,7 @@ private func performIosSubscriptionFetch(
         return
     }
     let appVer = tachyonInstalledAppVersion()
-    let uaVer = appVer.isEmpty ? "0.2.5" : appVer
+    let uaVer = appVer.isEmpty ? "0.2.6" : appVer
     let userAgents: [String] = {
         var list: [String] = []
         let c = customUa.trimmingCharacters(in: .whitespacesAndNewlines)

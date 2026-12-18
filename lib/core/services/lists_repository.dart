@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'cancellation_token.dart';
 import 'core_bridge.dart';
 
 typedef DeltaApplier = Future<Uint8List?> Function(Uint8List base, Uint8List patch);
@@ -67,25 +68,32 @@ class ListsRepository {
   Future<List<int>> _getBytesWithTunnelFallback(
     Uri uri, {
     Duration timeout = const Duration(seconds: 30),
+    CancellationToken? cancelToken,
   }) async {
+    cancelToken?.throwIfCancelled();
     if (_hasCustomClient) {
       final request = await _client.getUrl(uri).timeout(timeout);
+      cancelToken?.throwIfCancelled();
       final response = await request.close().timeout(timeout);
+      cancelToken?.throwIfCancelled();
       if (response.statusCode != 200) {
         throw HttpException('HTTP ${response.statusCode}');
       }
       final bytes = <int>[];
       await for (final chunk in response) {
+        cancelToken?.throwIfCancelled();
         bytes.addAll(chunk);
       }
       return bytes;
     }
 
     final useProxy = await _isLocalProxyAlive();
+    cancelToken?.throwIfCancelled();
     final modes = useProxy ? const [true, false] : const [false];
     Object? lastError;
 
     for (final viaProxy in modes) {
+      cancelToken?.throwIfCancelled();
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 10)
         ..idleTimeout = const Duration(seconds: 5);
@@ -94,9 +102,18 @@ class ListsRepository {
       } else {
         client.findProxy = null;
       }
+      void abortClient() {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      }
+
+      cancelToken?.onCancel(abortClient);
       try {
         final request = await client.getUrl(uri).timeout(timeout);
+        cancelToken?.throwIfCancelled();
         final response = await request.close().timeout(timeout);
+        cancelToken?.throwIfCancelled();
         if (response.statusCode != 200) {
           await response.drain<void>();
           lastError = HttpException('HTTP ${response.statusCode}');
@@ -104,27 +121,38 @@ class ListsRepository {
         }
         final bytes = <int>[];
         await for (final chunk in response.timeout(timeout)) {
+          cancelToken?.throwIfCancelled();
           bytes.addAll(chunk);
         }
         if (bytes.isNotEmpty) {
           return bytes;
         }
+      } on OperationCancelledException {
+        rethrow;
       } catch (e) {
+        if (cancelToken?.isCancelled == true) {
+          throw const OperationCancelledException();
+        }
         lastError = e;
       } finally {
+        cancelToken?.removeListener(abortClient);
         client.close(force: true);
       }
     }
+    cancelToken?.throwIfCancelled();
     throw lastError ?? const HttpException('не удалось загрузить ресурс');
   }
 
   /// Скачивает каталог. Ошибка не критична: приложение работает и без него.
-  Future<ListsCatalog> refreshCatalog() async {
+  Future<ListsCatalog> refreshCatalog({CancellationToken? cancelToken}) async {
+    cancelToken?.throwIfCancelled();
     final targetUrl = baseUrl == repoRoot ? catalogUrl : '$baseUrl/release/catalog.json';
     final bytes = await _getBytesWithTunnelFallback(
       Uri.parse(targetUrl),
       timeout: const Duration(seconds: 20),
+      cancelToken: cancelToken,
     );
+    cancelToken?.throwIfCancelled();
     final body = utf8.decode(bytes, allowMalformed: true);
     _catalog = ListsCatalog.fromJson(jsonDecode(body) as Map<String, dynamic>);
     return _catalog!;
@@ -136,7 +164,8 @@ class ListsRepository {
   /// Скачивает список в формате `.trs` (с инкрементальной TDLT-дельтой при наличии локальной базы).
   ///
   /// Возвращает путь к файлу или текст ошибки.
-  Future<String> download(String id) async {
+  Future<String> download(String id, {CancellationToken? cancelToken}) async {
+    cancelToken?.throwIfCancelled();
     final listsDir = Directory('$directory/lists');
     if (!await listsDir.exists()) {
       await listsDir.create(recursive: true);
@@ -147,11 +176,12 @@ class ListsRepository {
 
     // Пробуем инкрементальное обновление `.trs.delta`, если локальный `.trs` уже существует.
     if (entry != null && await file.exists()) {
-      final deltaAppliedPath = await _tryApplyDelta(file, entry);
+      final deltaAppliedPath = await _tryApplyDelta(file, entry, cancelToken: cancelToken);
       if (deltaAppliedPath != null) {
         return deltaAppliedPath;
       }
     }
+    cancelToken?.throwIfCancelled();
 
     // Полное скачивание `.trs` (основной путь и автоматический fallback при несовпадении дельты).
     final relative = (entry != null && entry.trsPath.isNotEmpty)
@@ -163,12 +193,16 @@ class ListsRepository {
       bytes = await _getBytesWithTunnelFallback(
         Uri.parse(url),
         timeout: const Duration(seconds: 45),
+        cancelToken: cancelToken,
       );
+    } on OperationCancelledException {
+      rethrow;
     } on HttpException catch (e) {
       return 'список недоступен: ${e.message}';
     } catch (e) {
       return 'список недоступен: $e';
     }
+    cancelToken?.throwIfCancelled();
     if (bytes.length < 4) {
       return 'файл пустой';
     }
@@ -199,8 +233,13 @@ class ListsRepository {
 
   /// Пытается применить `.trs.delta` к локальному `.trs`.
   /// Возвращает путь к файлу при успехе/актуальности либо `null` для fallback на полный `.trs`.
-  Future<String?> _tryApplyDelta(File localFile, ListsEntry entry) async {
+  Future<String?> _tryApplyDelta(
+    File localFile,
+    ListsEntry entry, {
+    CancellationToken? cancelToken,
+  }) async {
     try {
+      cancelToken?.throwIfCancelled();
       final baseBytes = await localFile.readAsBytes();
       if (baseBytes.length < 4 || String.fromCharCodes(baseBytes.take(4)) != 'TSRS') {
         return null;
@@ -220,7 +259,9 @@ class ListsRepository {
       final patchBytes = await _getBytesWithTunnelFallback(
         Uri.parse('$baseUrl/${entry.trsDeltaPath}'),
         timeout: const Duration(seconds: 30),
+        cancelToken: cancelToken,
       );
+      cancelToken?.throwIfCancelled();
       if (patchBytes.length < 4 || String.fromCharCodes(patchBytes.take(4)) != 'TDLT') {
         return null;
       }
@@ -237,6 +278,7 @@ class ListsRepository {
         Uint8List.fromList(baseBytes),
         Uint8List.fromList(patchBytes),
       );
+      cancelToken?.throwIfCancelled();
       if (patched == null || patched.length < 4) {
         return null;
       }
@@ -254,6 +296,8 @@ class ListsRepository {
       await temporary.writeAsBytes(patched, flush: true);
       await temporary.rename(localFile.path);
       return localFile.path;
+    } on OperationCancelledException {
+      rethrow;
     } catch (_) {
       return null;
     }

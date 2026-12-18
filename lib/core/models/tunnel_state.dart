@@ -29,6 +29,9 @@ class TunnelState {
     this.startedAt,
     this.serverName = '',
     this.pausedWifiSsid = '',
+    this.activeDataplane = '',
+    this.activeUdpMode = '',
+    this.fallbackNotice = '',
   });
 
   final VpnStatus status;
@@ -45,6 +48,15 @@ class TunnelState {
   /// Имя домашней Wi-Fi сети, в которой маршрутизация сейчас поставлена на авто-паузу.
   final String pausedWifiSsid;
 
+  /// Фактически активный режим передачи данных (`vpn`, `proxy_only`, `ebpf`, `tproxy`).
+  final String activeDataplane;
+
+  /// Режим обработки UDP (`tun`, `tproxy`, `direct`).
+  final String activeUdpMode;
+
+  /// Сообщение об автоматическом откате режима при старте.
+  final String fallbackNotice;
+
   bool get isPausedByWifi => pausedWifiSsid.isNotEmpty;
 
   TunnelState copyWith({
@@ -53,6 +65,9 @@ class TunnelState {
     DateTime? startedAt,
     String? serverName,
     String? pausedWifiSsid,
+    String? activeDataplane,
+    String? activeUdpMode,
+    String? fallbackNotice,
     bool clearStartedAt = false,
   }) {
     return TunnelState(
@@ -63,6 +78,9 @@ class TunnelState {
       startedAt: clearStartedAt ? null : (startedAt ?? this.startedAt),
       serverName: serverName ?? this.serverName,
       pausedWifiSsid: pausedWifiSsid ?? this.pausedWifiSsid,
+      activeDataplane: activeDataplane ?? this.activeDataplane,
+      activeUdpMode: activeUdpMode ?? this.activeUdpMode,
+      fallbackNotice: fallbackNotice ?? this.fallbackNotice,
     );
   }
 

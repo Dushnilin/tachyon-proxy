@@ -47,6 +47,18 @@ object TunnelStateHolder {
     @Volatile
     var pausedByWifiSsid: String = ""
 
+    /** Фактически активный режим передачи данных (`vpn`, `proxy_only`, `ebpf`, `tproxy`). */
+    @Volatile
+    var activeDataplane: String = ""
+
+    /** Режим обработки UDP (`tun`, `tproxy`, `direct`). */
+    @Volatile
+    var activeUdpMode: String = ""
+
+    /** Причина автоматического отката режима при запуске. */
+    @Volatile
+    var fallbackNotice: String = ""
+
     /** Последний JSON статистики ядра, обновляемый сервисом раз в 2 с, чтобы Flutter не опрашивал JNI повторно. */
     @Volatile
     var latestStatsJson: String = ""
@@ -103,6 +115,8 @@ object TunnelStateHolder {
         if (newState == State.Stopped || newState == State.Failed) {
             latestStatsJson = ""
             latestStatsAtMs = 0L
+            activeDataplane = ""
+            activeUdpMode = ""
         }
         listeners.forEach { listener ->
             runCatching { listener.onStateChanged(newState, newError) }

@@ -179,6 +179,22 @@
             </intent-filter>
         </receiver>
 
+        <!-- Внешнее управление для систем автоматизации (Tasker / MacroDroid / ADB) -->
+        <receiver
+            android:name="org.tachyon.vpn.BroadcastControlReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="app.tachyon.proxy.action.PROXY_START" />
+                <action android:name="app.tachyon.proxy.action.PROXY_STOP" />
+                <action android:name="app.tachyon.proxy.action.PROXY_TOGGLE" />
+                <action android:name="app.tachyon.proxy.action.SUBSCRIPTION_UPDATE" />
+                <action android:name="app.tachyon.proxy.action.SUBSCRIPTION_UPDATE_CANCEL" />
+                <action android:name="app.tachyon.proxy.action.RESOURCE_UPDATE" />
+                <action android:name="app.tachyon.proxy.action.RESOURCE_UPDATE_CANCEL" />
+            </intent-filter>
+        </receiver>
+
         <!-- Сканер QR-кодов (камера и галерея) -->
         <activity
             android:name="org.tachyon.vpn.QrScannerActivity"

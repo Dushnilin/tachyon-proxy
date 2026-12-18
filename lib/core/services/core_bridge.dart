@@ -69,6 +69,9 @@ class CoreBridge {
                 status: _parseStatus(data['status'] as String?),
                 error: (data['error'] as String?) ?? '',
                 pausedWifiSsid: (data['pausedWifiSsid'] as String?) ?? '',
+                activeDataplane: (data['activeDataplane'] as String?) ?? '',
+                activeUdpMode: (data['activeUdpMode'] as String?) ?? '',
+                fallbackNotice: (data['fallbackNotice'] as String?) ?? '',
               ),
             );
           case 'log':
@@ -273,6 +276,11 @@ class CoreBridge {
     String serverName = '',
     int mtu = 9000,
     bool proxyOnly = false,
+    String tunnelMode = 'vpn',
+    bool bypassLan = true,
+    bool rootDnsHijack = true,
+    bool rootUdpProxy = true,
+    bool rootFallback = true,
   }) async {
     try {
       final error = await _channel.invokeMethod<String>('start', {
@@ -282,10 +290,39 @@ class CoreBridge {
         'serverName': serverName,
         'mtu': mtu,
         'proxyOnly': proxyOnly,
+        'tunnelMode': tunnelMode,
+        'bypassLan': bypassLan,
+        'rootDnsHijack': rootDnsHijack,
+        'rootUdpProxy': rootUdpProxy,
+        'rootFallback': rootFallback,
       });
       return error;
     } on PlatformException catch (error) {
       return error.message ?? error.code;
+    }
+  }
+
+  /// Проверяет наличие root-доступа, cgroup v2, eBPF и TPROXY на устройстве Android.
+  Future<RootProbeInfo> probeRoot() async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, dynamic>('probeRoot');
+      if (raw == null) return const RootProbeInfo.unsupported('пустой ответ');
+      return RootProbeInfo.fromMap(raw);
+    } on MissingPluginException {
+      return const RootProbeInfo.unsupported('не поддерживается на этой платформе');
+    } on PlatformException catch (error) {
+      return RootProbeInfo.unsupported(error.message ?? error.code);
+    }
+  }
+
+  /// Принудительно очищает оставшиеся системные правила root-режима на Android.
+  Future<bool> rootCleanup() async {
+    try {
+      return await _channel.invokeMethod<bool>('rootCleanup') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 
@@ -308,6 +345,9 @@ class CoreBridge {
         error: (data['error'] as String?) ?? '',
         serverName: (data['server'] as String?) ?? '',
         pausedWifiSsid: (data['pausedWifiSsid'] as String?) ?? '',
+        activeDataplane: (data['activeDataplane'] as String?) ?? '',
+        activeUdpMode: (data['activeUdpMode'] as String?) ?? '',
+        fallbackNotice: (data['fallbackNotice'] as String?) ?? '',
       );
     } on PlatformException {
       return const TunnelState();
@@ -593,6 +633,22 @@ class CoreBridge {
       return const [];
     }
   }
+
+  /// Возвращает снимок сведений о последнем сбое JVM / панике ядра и причинах выхода процесса.
+  Future<Map<String, dynamic>?> crashReport() async {
+    try {
+      final raw = await _channel.invokeMethod<String>('crashReport');
+      if (raw == null || raw.trim().isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      return null;
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 /// Живая телеметрия узла в балансировщике `urltest` (`tachyon-core` 0.3.9+).
@@ -766,4 +822,61 @@ class WifiStatusInfo {
   final bool locationEnabled;
   final List<String> nearbySsids;
   final String pausedWifiSsid;
+}
+
+/// Результат проверки root-окружения, eBPF и TPROXY на Android.
+class RootProbeInfo {
+  const RootProbeInfo({
+    this.rootAvailable = false,
+    this.uid = -1,
+    this.kernel = '',
+    this.cgroup2Path = '',
+    this.bpfSyscall = false,
+    this.bpfLink = false,
+    this.ebpfSupported = false,
+    this.tproxySupported = false,
+    this.iptables = false,
+    this.ip6tables = false,
+    this.reason = '',
+  });
+
+  const RootProbeInfo.unsupported([this.reason = ''])
+      : rootAvailable = false,
+        uid = -1,
+        kernel = '',
+        cgroup2Path = '',
+        bpfSyscall = false,
+        bpfLink = false,
+        ebpfSupported = false,
+        tproxySupported = false,
+        iptables = false,
+        ip6tables = false;
+
+  final bool rootAvailable;
+  final int uid;
+  final String kernel;
+  final String cgroup2Path;
+  final bool bpfSyscall;
+  final bool bpfLink;
+  final bool ebpfSupported;
+  final bool tproxySupported;
+  final bool iptables;
+  final bool ip6tables;
+  final String reason;
+
+  factory RootProbeInfo.fromMap(Map<String, dynamic> map) {
+    return RootProbeInfo(
+      rootAvailable: map['rootAvailable'] == true,
+      uid: (map['uid'] as num?)?.toInt() ?? -1,
+      kernel: (map['kernel'] as String?) ?? '',
+      cgroup2Path: (map['cgroup2Path'] as String?) ?? '',
+      bpfSyscall: map['bpfSyscall'] == true,
+      bpfLink: map['bpfLink'] == true,
+      ebpfSupported: map['ebpfSupported'] == true,
+      tproxySupported: map['tproxySupported'] == true,
+      iptables: map['iptables'] == true,
+      ip6tables: map['ip6tables'] == true,
+      reason: (map['reason'] as String?) ?? '',
+    );
+  }
 }

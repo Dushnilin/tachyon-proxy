@@ -22,7 +22,9 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.tachyon.vpn.CrashReporter
 import org.tachyon.vpn.QrScannerActivity
+import org.tachyon.vpn.RootDataplaneController
 import org.tachyon.vpn.TachyonCore
 import org.tachyon.vpn.TachyonVpnService
 import org.tachyon.vpn.TunnelStateHolder
@@ -151,6 +153,11 @@ class MainActivity : FlutterFragmentActivity() {
                     pending.serverName,
                     pending.mtu,
                     pending.proxyOnly,
+                    pending.tunnelMode,
+                    pending.bypassLan,
+                    pending.rootDnsHijack,
+                    pending.rootUdpProxy,
+                    pending.rootFallback,
                     pending.forceStart,
                 )
                 pending.result.success(null)
@@ -179,6 +186,9 @@ class MainActivity : FlutterFragmentActivity() {
                     "status" to statusName,
                     "error" to (error ?: ""),
                     "pausedWifiSsid" to pausedWifi,
+                    "activeDataplane" to TunnelStateHolder.activeDataplane,
+                    "activeUdpMode" to TunnelStateHolder.activeUdpMode,
+                    "fallbackNotice" to TunnelStateHolder.fallbackNotice,
                 ),
             )
         }
@@ -193,6 +203,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val iconCache = LruCache<String, ByteArray>(256)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashReporter.install(applicationContext)
         TachyonCore.ensureInitialized(applicationContext)
         super.onCreate(savedInstanceState)
         WifiSsidHelper.ensureRegistered(applicationContext)
@@ -402,6 +413,9 @@ class MainActivity : FlutterFragmentActivity() {
                     "secureStoreWrite" -> handleSecureStoreWrite(call, result)
                     "secureStoreRead" -> handleSecureStoreRead(call, result)
                     "secureStoreDelete" -> handleSecureStoreDelete(call, result)
+                    "probeRoot" -> handleProbeRoot(result)
+                    "rootCleanup" -> handleRootCleanup(result)
+                    "crashReport" -> handleCrashReport(result)
                     else -> result.notImplemented()
                 }
             }
@@ -587,6 +601,11 @@ class MainActivity : FlutterFragmentActivity() {
         val serverName = call.argument<String>("serverName").orEmpty()
         val mtu = call.argument<Int>("mtu") ?: 9000
         val proxyOnly = call.argument<Boolean>("proxyOnly") ?: false
+        val tunnelMode = TachyonVpnService.normalizeTunnelMode(call.argument<String>("tunnelMode"))
+        val bypassLan = call.argument<Boolean>("bypassLan") ?: true
+        val rootDnsHijack = call.argument<Boolean>("rootDnsHijack") ?: true
+        val rootUdpProxy = call.argument<Boolean>("rootUdpProxy") ?: true
+        val rootFallback = call.argument<Boolean>("rootFallback") ?: true
         val forceStart = call.argument<Boolean>("forceStart") ?: true
 
         submitTask(ioExecutor, Runnable {
@@ -621,7 +640,8 @@ class MainActivity : FlutterFragmentActivity() {
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (!proxyOnly) {
+                val needsVpnPermission = !proxyOnly && tunnelMode == TachyonVpnService.MODE_VPN
+                if (needsVpnPermission) {
                     val prepare = VpnService.prepare(this)
                     if (prepare != null) {
                         pendingStart = PendingStart(
@@ -631,6 +651,11 @@ class MainActivity : FlutterFragmentActivity() {
                             serverName,
                             mtu,
                             proxyOnly,
+                            tunnelMode,
+                            bypassLan,
+                            rootDnsHijack,
+                            rootUdpProxy,
+                            rootFallback,
                             forceStart,
                             result,
                         )
@@ -638,7 +663,20 @@ class MainActivity : FlutterFragmentActivity() {
                         return@runOnUiThread
                     }
                 }
-                startTunnel(config, allowedApps, disallowedApps, serverName, mtu, proxyOnly, forceStart)
+                startTunnel(
+                    config,
+                    allowedApps,
+                    disallowedApps,
+                    serverName,
+                    mtu,
+                    proxyOnly,
+                    tunnelMode,
+                    bypassLan,
+                    rootDnsHijack,
+                    rootUdpProxy,
+                    rootFallback,
+                    forceStart,
+                )
                 result.success(null)
             }
         })
@@ -649,7 +687,7 @@ class MainActivity : FlutterFragmentActivity() {
         val intent = Intent(this, TachyonVpnService::class.java).setAction(
             TachyonVpnService.ACTION_STOP,
         )
-        startService(intent)
+        runCatching { startService(intent) }
         result.success(null)
     }
 
@@ -666,7 +704,32 @@ class MainActivity : FlutterFragmentActivity() {
             "error" to (TunnelStateHolder.error ?: ""),
             "server" to TunnelStateHolder.serverName,
             "pausedWifiSsid" to pausedWifi,
+            "activeDataplane" to TunnelStateHolder.activeDataplane,
+            "activeUdpMode" to TunnelStateHolder.activeUdpMode,
+            "fallbackNotice" to TunnelStateHolder.fallbackNotice,
         )
+    }
+
+    private fun handleProbeRoot(result: MethodChannel.Result) {
+        submitTask(ioExecutor, Runnable {
+            val probe = runCatching { RootDataplaneController.probe(applicationContext) }
+                .getOrElse { err ->
+                    org.tachyon.vpn.RootProbeResult(reason = err.message ?: "ошибка проверки")
+                }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(probe.toMap())
+            }
+        })
+    }
+
+    private fun handleRootCleanup(result: MethodChannel.Result) {
+        submitTask(ioExecutor, Runnable {
+            val ok = runCatching { RootDataplaneController.cleanupStale(applicationContext) }
+                .getOrDefault(false)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(ok)
+            }
+        })
     }
 
     /** Версия нативного ядра. */
@@ -688,10 +751,20 @@ class MainActivity : FlutterFragmentActivity() {
             return
         }
         submitTask(ioExecutor, Runnable {
-            val stats = TachyonCore.stats()
+            val stats = runCatching { TachyonCore.stats() }.getOrElse { cached.ifEmpty { "{}" } }
             TunnelStateHolder.updateStats(stats)
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) result.success(stats)
+            }
+        })
+    }
+
+    /** Снимок сведений о предыдущем завершении процесса и панике ядра. */
+    private fun handleCrashReport(result: MethodChannel.Result) {
+        submitTask(ioExecutor, Runnable {
+            val report = runCatching { CrashReporter.buildReportJson(applicationContext) }.getOrNull()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(report)
             }
         })
     }
@@ -1147,6 +1220,11 @@ class MainActivity : FlutterFragmentActivity() {
         serverName: String,
         mtu: Int,
         proxyOnly: Boolean = false,
+        tunnelMode: String = TachyonVpnService.MODE_VPN,
+        bypassLan: Boolean = true,
+        rootDnsHijack: Boolean = true,
+        rootUdpProxy: Boolean = true,
+        rootFallback: Boolean = true,
         forceStart: Boolean = true,
     ) {
         val intent = Intent(this, TachyonVpnService::class.java).apply {
@@ -1155,6 +1233,11 @@ class MainActivity : FlutterFragmentActivity() {
             putExtra(TachyonVpnService.EXTRA_SERVER_NAME, serverName)
             putExtra(TachyonVpnService.EXTRA_MTU, mtu)
             putExtra(TachyonVpnService.EXTRA_PROXY_ONLY, proxyOnly)
+            putExtra(TachyonVpnService.EXTRA_TUNNEL_MODE, tunnelMode)
+            putExtra(TachyonVpnService.EXTRA_BYPASS_LAN, bypassLan)
+            putExtra(TachyonVpnService.EXTRA_ROOT_DNS_HIJACK, rootDnsHijack)
+            putExtra(TachyonVpnService.EXTRA_ROOT_UDP_PROXY, rootUdpProxy)
+            putExtra(TachyonVpnService.EXTRA_ROOT_FALLBACK, rootFallback)
             putExtra(TachyonVpnService.EXTRA_FORCE_START, forceStart)
             putStringArrayListExtra(
                 TachyonVpnService.EXTRA_ALLOWED_PACKAGES,
@@ -1169,10 +1252,20 @@ class MainActivity : FlutterFragmentActivity() {
             TunnelStateHolder.state == TunnelStateHolder.State.Starting
         TunnelStateHolder.serverName = serverName
         TunnelStateHolder.update(TunnelStateHolder.State.Starting, null)
-        if (!alreadyActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        runCatching {
+            if (!alreadyActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                intent.putExtra(TachyonVpnService.EXTRA_FOREGROUND_REQUIRED, true)
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        }.onFailure { err ->
+            CrashReporter.recordNonFatal(this, "startTunnel", err)
+            TunnelStateHolder.update(
+                TunnelStateHolder.State.Failed,
+                err.message ?: "Не удалось запустить службу",
+                pausedWifi = "",
+            )
         }
     }
 
@@ -1184,6 +1277,11 @@ class MainActivity : FlutterFragmentActivity() {
         val serverName: String,
         val mtu: Int,
         val proxyOnly: Boolean,
+        val tunnelMode: String,
+        val bypassLan: Boolean,
+        val rootDnsHijack: Boolean,
+        val rootUdpProxy: Boolean,
+        val rootFallback: Boolean,
         val forceStart: Boolean,
         val result: MethodChannel.Result,
     )

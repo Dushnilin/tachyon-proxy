@@ -11,6 +11,7 @@ import '../../app/widgets/morphe.dart';
 import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
 import '../../core/services/privacy_mask.dart';
+import 'strategy_inspector_screen.dart';
 
 /// Экран комплексной диагностики сети, проверки доступности сервисов,
 /// детектора IP/гео и встроенного спидтеста.
@@ -504,6 +505,67 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             ),
           ),
           const SizedBox(height: Space.xl),
+          SectionLabel(
+            AppLocale.tr(
+              'Инспектор и подбор стратегий',
+              'Path Inspector & Strategy Picker',
+            ),
+          ),
+          HairlineCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.radar_rounded, size: 20, color: tokens.accent),
+                    const SizedBox(width: Space.sm),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            AppLocale.tr(
+                              'Диагностика маршрута и автоподбор Desync',
+                              'Path audit and Desync strategy picker',
+                            ),
+                            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            controller.runningStrategyInspector
+                                ? controller.strategyInspectorProgress.message
+                                : AppLocale.tr(
+                                    'Проверка DNS, TLS/SNI, порога 16 КиБ, QUIC, рейтинг 9 протоколов и подбор стратегий.',
+                                    'DNS, TLS/SNI, 16 KiB limit and QUIC audit, 9-protocol ranking, and Desync sweep.',
+                                  ),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Space.md),
+                FilledButton.tonalIcon(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const StrategyInspectorScreen(),
+                    ),
+                  ),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                  label: Text(
+                    AppLocale.tr(
+                      'Открыть инспектор и подборщик',
+                      'Open Inspector & Picker',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: Space.xl),
           const SectionLabel('Тест скорости (Speedtest)'),
           HairlineCard(
             child: Column(
@@ -763,9 +825,11 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                             : (_flightLog?['entries'] is List
                                 ? _flightLog!['entries'] as List
                                 : null);
+                        final crashReport = await controller.loadCrashReport();
                         final bundle = controller.buildSupportBundle(
                           leakAudit: _leakAudit,
                           flightEntries: flightItems,
+                          crashReport: crashReport,
                         );
                         await Clipboard.setData(ClipboardData(text: bundle));
                         await controller.shareText(

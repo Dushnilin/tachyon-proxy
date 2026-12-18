@@ -2413,17 +2413,21 @@ class DesyncSettings {
     this.cellularPreset = 'fake_split',
     this.customSni = 'www.google.com',
     this.quicDesync = true,
+    this.tlsrecFirst = false,
+    this.fakeTtl = 0,
+    this.quicMode = 'auto',
   });
 
   /// Включена ли десинхронизация пакетов.
   final bool enabled;
 
   /// Рецепт: `auto`, `fake_split`, `fake_disorder`, `multi_split`, `split`,
-  /// `disorder`, `tlsrec`, `fake`, `oob`.
+  /// `disorder`, `tlsrec`, `fake`, `oob`, `disoob`, `faked_split`,
+  /// `faked_disorder`, `firstbyte`.
   final String preset;
 
   /// Способ маркировки тестовых пакетов: `md5`, `timestamp`, `badseq`, `badsum`,
-  /// `autottl`.
+  /// `autottl` и др.
   final String fooling;
 
   /// Адаптивная подстройка рецепта под провайдера (кэш состояния).
@@ -2441,6 +2445,22 @@ class DesyncSettings {
   /// Десинхронизация пакетов QUIC (UDP 443).
   final bool quicDesync;
 
+  /// Предварительная фрагментация записи TLS до отправки сегментов.
+  final bool tlsrecFirst;
+
+  /// Ограниченный TTL для вспомогательных пакетов (`0` — автоматически).
+  final int fakeTtl;
+
+  /// Режим QUIC на маршруте `desync`: `auto`, `reject`, `fail_fast`, `relay_fallback`.
+  final String quicMode;
+
+  static const Set<String> validQuicModes = {
+    'auto',
+    'reject',
+    'fail_fast',
+    'relay_fallback',
+  };
+
   DesyncSettings copyWith({
     bool? enabled,
     String? preset,
@@ -2450,7 +2470,13 @@ class DesyncSettings {
     String? cellularPreset,
     String? customSni,
     bool? quicDesync,
+    bool? tlsrecFirst,
+    int? fakeTtl,
+    String? quicMode,
   }) {
+    final nextFakeTtl = (fakeTtl ?? this.fakeTtl).clamp(0, 64);
+    final rawQuicMode = quicMode ?? this.quicMode;
+    final nextQuicMode = validQuicModes.contains(rawQuicMode) ? rawQuicMode : 'auto';
     return DesyncSettings(
       enabled: enabled ?? this.enabled,
       preset: preset ?? this.preset,
@@ -2460,6 +2486,9 @@ class DesyncSettings {
       cellularPreset: cellularPreset ?? this.cellularPreset,
       customSni: customSni ?? this.customSni,
       quicDesync: quicDesync ?? this.quicDesync,
+      tlsrecFirst: tlsrecFirst ?? this.tlsrecFirst,
+      fakeTtl: nextFakeTtl,
+      quicMode: nextQuicMode,
     );
   }
 
@@ -2472,18 +2501,30 @@ class DesyncSettings {
         'cellularPreset': cellularPreset,
         'customSni': customSni,
         'quicDesync': quicDesync,
+        if (tlsrecFirst) 'tlsrecFirst': tlsrecFirst,
+        if (fakeTtl > 0) 'fakeTtl': fakeTtl,
+        if (quicMode != 'auto') 'quicMode': quicMode,
       };
 
-  static DesyncSettings fromJson(Map<String, dynamic> json) => DesyncSettings(
-        enabled: json['enabled'] == true,
-        preset: (json['preset'] as String?) ?? 'auto',
-        fooling: (json['fooling'] as String?) ?? 'autottl',
-        autoTune: json['autoTune'] != false,
-        wifiPreset: (json['wifiPreset'] as String?) ?? 'fake_disorder',
-        cellularPreset: (json['cellularPreset'] as String?) ?? 'fake_split',
-        customSni: (json['customSni'] as String?) ?? 'www.google.com',
-        quicDesync: json['quicDesync'] != false,
-      );
+  static DesyncSettings fromJson(Map<String, dynamic> json) {
+    final rawQuicMode = (json['quicMode'] as String?) ?? 'auto';
+    final normalizedQuicMode =
+        validQuicModes.contains(rawQuicMode) ? rawQuicMode : 'auto';
+    final rawFakeTtl = (json['fakeTtl'] as num?)?.toInt() ?? 0;
+    return DesyncSettings(
+      enabled: json['enabled'] == true,
+      preset: (json['preset'] as String?) ?? 'auto',
+      fooling: (json['fooling'] as String?) ?? 'autottl',
+      autoTune: json['autoTune'] != false,
+      wifiPreset: (json['wifiPreset'] as String?) ?? 'fake_disorder',
+      cellularPreset: (json['cellularPreset'] as String?) ?? 'fake_split',
+      customSni: (json['customSni'] as String?) ?? 'www.google.com',
+      quicDesync: json['quicDesync'] != false,
+      tlsrecFirst: json['tlsrecFirst'] == true,
+      fakeTtl: rawFakeTtl.clamp(0, 64),
+      quicMode: normalizedQuicMode,
+    );
+  }
 }
 
 /// Описание режима нативного балансировщика `tachyon-core` 0.3.9.
@@ -3478,6 +3519,8 @@ class RuntimeConfig {
     this.trustedWifiDirectRule = false,
     this.directOnExpensive = false,
     this.directOnConstrained = false,
+    this.enableLocalDns = false,
+    this.localDnsPort = 1053,
   });
 
   final Profile profile;
@@ -3557,6 +3600,12 @@ class RuntimeConfig {
 
   /// Режим «Только прокси» (:2080) без поднятия системного VPN TUN.
   final bool proxyOnly;
+
+  /// Локальный inbound `dns-in` (127.0.0.1 / ::1) для перехвата системного DNS в root-режиме.
+  final bool enableLocalDns;
+
+  /// Порт локального inbound `dns-in`.
+  final int localDnsPort;
 
   /// Каскадный сервер (Proxy Chain / Detour), через который идёт основной прокси.
   final Profile? detourProfile;
@@ -4028,6 +4077,12 @@ class RuntimeConfig {
     // Перехват DNS: запросы приложений к резолверам из VpnService уходят в
     // DNS-подсистему ядра, а не в сеть напрямую.
     routeRules.add({'protocol': 'dns', 'action': 'hijack-dns'});
+    if (enableLocalDns) {
+      routeRules.add({
+        'inbound': dns.ipv6 ? const ['dns-in', 'dns-in6'] : const ['dns-in'],
+        'action': 'reject',
+      });
+    }
 
     if (dns.routeMode == 'split_ru') {
       dnsRules.add({
@@ -4685,6 +4740,9 @@ class RuntimeConfig {
         'fooling': desync.fooling,
         'auto_tune': desync.autoTune,
         'quic_desync': desync.quicDesync,
+        if (desync.tlsrecFirst) 'tlsrec_first': true,
+        if (desync.fakeTtl > 0) 'fake_ttl': desync.fakeTtl,
+        if (desync.quicMode != 'auto') 'quic_mode': desync.quicMode,
         if (fakeSni.isNotEmpty) 'fake_sni': fakeSni,
       });
     }
@@ -4840,6 +4898,20 @@ class RuntimeConfig {
           'listen': allowLan ? '0.0.0.0' : '127.0.0.1',
           'listen_port': 2080,
         },
+        if (enableLocalDns)
+          {
+            'type': 'direct',
+            'tag': 'dns-in',
+            'listen': '127.0.0.1',
+            'listen_port': localDnsPort,
+          },
+        if (enableLocalDns && dns.ipv6)
+          {
+            'type': 'direct',
+            'tag': 'dns-in6',
+            'listen': '::1',
+            'listen_port': localDnsPort,
+          },
       ],
       'outbounds': outbounds,
       if (endpoints.isNotEmpty) 'endpoints': endpoints,

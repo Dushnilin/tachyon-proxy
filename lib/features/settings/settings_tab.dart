@@ -340,6 +340,23 @@ class _SettingsTabState extends State<SettingsTab> {
                           value: settings.proxyOnly,
                           onChanged: controller.setProxyOnly,
                         ),
+                        if (Platform.isAndroid) ...[
+                          const Hairline(),
+                          SwitchRow(
+                            title: AppLocale.tr(
+                              'Обходить локальные сети и точку доступа',
+                              'Bypass LAN and hotspot subnets',
+                            ),
+                            subtitle: AppLocale.tr(
+                              'Исключать LAN, tethering и мультикаст из перехвата',
+                              'Exclude LAN, tethering and multicast from capture',
+                            ),
+                            value: settings.bypassLan,
+                            onChanged: controller.setBypassLan,
+                          ),
+                          const Hairline(),
+                          _RootDataplaneSection(controller: controller),
+                        ],
                         const Hairline(),
                         SwitchRow(
                           title: AppLocale.tr(
@@ -458,6 +475,23 @@ class _SettingsTabState extends State<SettingsTab> {
                           value: settings.autoStart,
                           onChanged: controller.setAutoStart,
                         ),
+                        if (Platform.isAndroid) ...[
+                          const Hairline(),
+                          SwitchRow(
+                            title: AppLocale.tr(
+                              'Внешнее управление (Broadcast)',
+                              'External control (Broadcast)',
+                            ),
+                            subtitle: AppLocale.tr(
+                              'Tasker, MacroDroid, ADB-скрипты',
+                              'Tasker, MacroDroid, ADB automation',
+                            ),
+                            value: settings.broadcastControl,
+                            onChanged: controller.setBroadcastControl,
+                          ),
+                          if (settings.broadcastControl)
+                            _BroadcastControlHint(tokens: tokens),
+                        ],
                         if (Platform.isAndroid) ...[
                           const Hairline(),
                           FocusableTap(
@@ -613,6 +647,8 @@ class _SettingsTabState extends State<SettingsTab> {
                               ],
                             ),
                           ),
+                        const Hairline(),
+                        _ManualUpdatesSection(controller: controller),
                       ],
                     ),
                   ),
@@ -1133,7 +1169,10 @@ class _SettingsTabState extends State<SettingsTab> {
                     title: 'Support Bundle (без секретов)',
                     subtitle: 'обезличенный JSON-отчёт и хвост логов для поддержки',
                     onTap: () async {
-                      final bundle = controller.buildSupportBundle();
+                      final crashReport = await controller.loadCrashReport();
+                      final bundle = controller.buildSupportBundle(
+                        crashReport: crashReport,
+                      );
                       await Clipboard.setData(ClipboardData(text: bundle));
                       await controller.shareText(
                         bundle,
@@ -2126,6 +2165,439 @@ class _HomeWifiSettingsCard extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _RootDataplaneSection extends StatelessWidget {
+  const _RootDataplaneSection({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.tokens;
+    final settings = controller.settings;
+    final probe = controller.rootProbe;
+    final tunnel = controller.tunnel;
+    final isRootMode =
+        settings.tunnelMode == 'ebpf' || settings.tunnelMode == 'tproxy';
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            AppLocale.tr(
+              'Режим перехвата трафика',
+              'Traffic capture mode',
+            ),
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w500,
+                ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            settings.proxyOnly
+                ? AppLocale.tr(
+                    'Активен режим «Только локальный прокси (:2080)»',
+                    'Local proxy only (:2080) mode is active',
+                  )
+                : AppLocale.tr(
+                    'VPN работает без root; eBPF и TPROXY требуют Magisk / KernelSU',
+                    'VPN works without root; eBPF and TPROXY require Magisk / KernelSU',
+                  ),
+            style: TextStyle(fontSize: 11.5, color: tokens.muted),
+          ),
+          const SizedBox(height: Space.sm),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final item in const [
+                ('vpn', 'VPN (TUN)'),
+                ('ebpf', 'eBPF (Root)'),
+                ('tproxy', 'TPROXY (Root)'),
+              ])
+                ChoiceChip(
+                  label: Text(item.$2),
+                  selected: settings.tunnelMode == item.$1,
+                  onSelected: (_) => controller.setTunnelMode(item.$1),
+                ),
+            ],
+          ),
+          if (isRootMode || probe != null) ...[
+            const SizedBox(height: Space.sm),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: tokens.accentSoft.withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(Radii.control),
+                border: Border.all(color: tokens.line),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          probe == null
+                              ? AppLocale.tr(
+                                  'Окружение ещё не проверено',
+                                  'Environment not probed yet',
+                                )
+                              : (probe.rootAvailable
+                                  ? 'Root: OK · ${probe.kernel.isNotEmpty ? probe.kernel : 'Linux'}'
+                                  : AppLocale.tr(
+                                      'Root недоступен: ${probe.reason}',
+                                      'Root unavailable: ${probe.reason}',
+                                    )),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: tokens.ink,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: controller.probingRoot
+                            ? null
+                            : () => controller.probeRoot(),
+                        child: Text(
+                          controller.probingRoot
+                              ? AppLocale.tr('Проверка...', 'Probing...')
+                              : AppLocale.tr('Проверить', 'Probe'),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () async {
+                          final ok = await controller.cleanupRootRules();
+                          if (context.mounted) {
+                            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  ok
+                                      ? AppLocale.tr(
+                                          'Системные правила root-режима очищены',
+                                          'Root dataplane rules cleaned up',
+                                        )
+                                      : AppLocale.tr(
+                                          'Не удалось очистить правила (проверьте root)',
+                                          'Cleanup failed (check root)',
+                                        ),
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                        child: Text(AppLocale.tr('Сброс', 'Cleanup')),
+                      ),
+                    ],
+                  ),
+                  if (probe != null && probe.rootAvailable) ...[
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        Pill(
+                          label: probe.ebpfSupported
+                              ? (probe.bpfLink ? 'eBPF · link' : 'eBPF · legacy')
+                              : 'eBPF: —',
+                          color: probe.ebpfSupported ? tokens.success : tokens.muted,
+                          filled: probe.ebpfSupported,
+                        ),
+                        Pill(
+                          label: probe.tproxySupported ? 'TPROXY · OK' : 'TPROXY: —',
+                          color: probe.tproxySupported ? tokens.success : tokens.muted,
+                          filled: probe.tproxySupported,
+                        ),
+                        if (probe.cgroup2Path.isNotEmpty)
+                          Pill(
+                            label: 'cgroup2',
+                            color: tokens.accent,
+                          ),
+                      ],
+                    ),
+                  ],
+                  if (tunnel.activeDataplane.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      'Активно: ${tunnel.activeDataplane.toUpperCase()}'
+                      '${tunnel.activeUdpMode.isNotEmpty ? ' · UDP: ${tunnel.activeUdpMode}' : ''}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: tokens.muted,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                  if (tunnel.fallbackNotice.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      tunnel.fallbackNotice,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: tokens.warning,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (isRootMode) ...[
+              const SizedBox(height: 4),
+              SwitchRow(
+                title: AppLocale.tr(
+                  'Перехват системного DNS (53 -> ядро)',
+                  'Intercept system DNS (53 -> core)',
+                ),
+                subtitle: AppLocale.tr(
+                  'Изолирует DNS-запросы без сторонних модулей',
+                  'Routes system DNS queries through core resolver',
+                ),
+                value: settings.rootDnsHijack,
+                onChanged: controller.setRootDnsHijack,
+              ),
+              const Hairline(),
+              SwitchRow(
+                title: AppLocale.tr(
+                  'Проксировать UDP (TPROXY -> SOCKS5)',
+                  'Proxy UDP (TPROXY -> SOCKS5)',
+                ),
+                subtitle: AppLocale.tr(
+                  'Прочий UDP кроме порта 53 (QUIC, игры, звонки)',
+                  'Non-DNS UDP traffic (QUIC, games, voice)',
+                ),
+                value: settings.rootUdpProxy,
+                onChanged: controller.setRootUdpProxy,
+              ),
+              const Hairline(),
+              SwitchRow(
+                title: AppLocale.tr(
+                  'Авто-откат (eBPF -> TPROXY -> VPN)',
+                  'Auto-fallback (eBPF -> TPROXY -> VPN)',
+                ),
+                subtitle: AppLocale.tr(
+                  'Переключаться на резервный режим при отказе ядра',
+                  'Fallback to alternative dataplane if kernel rejects hooks',
+                ),
+                value: settings.rootFallbackToVpn,
+                onChanged: controller.setRootFallbackToVpn,
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _BroadcastControlHint extends StatelessWidget {
+  const _BroadcastControlHint({required this.tokens});
+
+  final TachyonTokens tokens;
+
+  static const _sampleCmd =
+      'adb shell am broadcast -n app.tachyon.tachyon_proxy/org.tachyon.vpn.BroadcastControlReceiver -a app.tachyon.proxy.action.PROXY_TOGGLE';
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: Space.sm),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: tokens.accentSoft.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(Radii.control),
+          border: Border.all(color: tokens.line),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'app.tachyon.proxy.action.*',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      fontFamily: 'monospace',
+                      color: tokens.ink,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: AppLocale.tr('Копировать команду ADB', 'Copy ADB command'),
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  onPressed: () {
+                    Clipboard.setData(const ClipboardData(text: _sampleCmd));
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          AppLocale.tr(
+                            'Команда ADB скопирована',
+                            'ADB command copied',
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 2),
+            Text(
+              'PROXY_START · PROXY_STOP · PROXY_TOGGLE · SUBSCRIPTION_UPDATE · SUBSCRIPTION_UPDATE_CANCEL · RESOURCE_UPDATE · RESOURCE_UPDATE_CANCEL',
+              style: TextStyle(
+                fontSize: 10.5,
+                height: 1.35,
+                fontFamily: 'monospace',
+                color: tokens.muted,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ManualUpdatesSection extends StatelessWidget {
+  const _ManualUpdatesSection({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.tokens;
+    final subDone = controller.subscriptionsUpdateDone;
+    final subTotal = controller.subscriptionsUpdateTotal;
+    final resDone = controller.resourcesUpdateDone;
+    final resTotal = controller.resourcesUpdateTotal;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      AppLocale.tr('Подписки', 'Subscriptions'),
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w500,
+                          ),
+                    ),
+                    Text(
+                      controller.updatingSubscriptions
+                          ? (subTotal > 0
+                              ? '$subDone/$subTotal · ${controller.subscriptionsUpdateLabel}'
+                              : AppLocale.tr('Обновление...', 'Updating...'))
+                          : AppLocale.tr(
+                              'Обновить серверы из активных подписок',
+                              'Refresh servers from enabled subscriptions',
+                            ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: tokens.muted,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (controller.updatingSubscriptions)
+                TextButton(
+                  onPressed: controller.subscriptionsUpdateCancelRequested
+                      ? null
+                      : controller.cancelSubscriptionsUpdate,
+                  child: Text(AppLocale.tr('Отмена', 'Cancel')),
+                )
+              else
+                TextButton(
+                  onPressed: () => controller.refreshAllSubscriptions(),
+                  child: Text(AppLocale.tr('Обновить', 'Update')),
+                ),
+            ],
+          ),
+          if (controller.updatingSubscriptions)
+            Padding(
+              padding: const EdgeInsets.only(top: 4, bottom: 6),
+              child: LinearProgressIndicator(
+                value: subTotal > 0 ? (subDone / subTotal).clamp(0.0, 1.0) : null,
+                minHeight: 2,
+              ),
+            ),
+          const Hairline(),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      AppLocale.tr('Списки правил (.trs)', 'Rule lists (.trs)'),
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w500,
+                          ),
+                    ),
+                    Text(
+                      controller.updatingResources
+                          ? (resTotal > 0
+                              ? '$resDone/$resTotal · ${controller.resourcesUpdateLabel}'
+                              : controller.resourcesUpdateLabel)
+                          : AppLocale.tr(
+                              'Обновить каталог и активные списки',
+                              'Refresh catalog and enabled lists',
+                            ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: tokens.muted,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (controller.updatingResources)
+                TextButton(
+                  onPressed: controller.resourcesUpdateCancelRequested
+                      ? null
+                      : controller.cancelResourcesUpdate,
+                  child: Text(AppLocale.tr('Отмена', 'Cancel')),
+                )
+              else
+                TextButton(
+                  onPressed: () => controller.refreshAllResources(),
+                  child: Text(AppLocale.tr('Обновить', 'Update')),
+                ),
+            ],
+          ),
+          if (controller.updatingResources)
+            Padding(
+              padding: const EdgeInsets.only(top: 4, bottom: 2),
+              child: LinearProgressIndicator(
+                value: resTotal > 0 ? (resDone / resTotal).clamp(0.0, 1.0) : null,
+                minHeight: 2,
+              ),
+            ),
         ],
       ),
     );

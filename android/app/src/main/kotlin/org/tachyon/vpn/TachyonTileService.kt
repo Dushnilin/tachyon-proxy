@@ -22,6 +22,7 @@ class TachyonTileService : TileService() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashReporter.install(applicationContext)
         TachyonCore.ensureInitialized(applicationContext)
     }
 
@@ -44,7 +45,9 @@ class TachyonTileService : TileService() {
                 val stopIntent = Intent(this, TachyonVpnService::class.java).setAction(
                     TachyonVpnService.ACTION_STOP,
                 )
-                startService(stopIntent)
+                runCatching { startService(stopIntent) }.onFailure {
+                    android.util.Log.w("TachyonTile", "startService(STOP) не удался", it)
+                }
             }
             TunnelStateHolder.State.Stopped,
             TunnelStateHolder.State.Failed -> {
@@ -52,23 +55,24 @@ class TachyonTileService : TileService() {
                     val resumeIntent = Intent(this, TachyonVpnService::class.java).setAction(
                         TachyonVpnService.ACTION_FORCE_RESUME,
                     )
-                    startService(resumeIntent)
+                    runCatching { startService(resumeIntent) }.onFailure {
+                        android.util.Log.w("TachyonTile", "startService(FORCE_RESUME) не удался", it)
+                    }
                     return
                 }
-                if (VpnService.prepare(this) == null && TunnelStateHolder.hasCommandListeners()) {
+                val requiresVpn = TunnelLaunchHelper.readLastSessionRequiresVpn(this)
+                val vpnReady = !requiresVpn || VpnService.prepare(this) == null
+                if (vpnReady && TunnelStateHolder.hasCommandListeners()) {
                     TunnelStateHolder.dispatchCommand("connect")
                     return
                 }
                 val sessionFile = File(filesDir, TachyonVpnService.LAST_SESSION_FILE)
-                if (VpnService.prepare(this) == null && sessionFile.exists()) {
+                if (vpnReady && sessionFile.exists()) {
+                    TachyonCore.ensureInitialized(applicationContext)
                     val startIntent = Intent(this, TachyonVpnService::class.java).setAction(
                         TachyonVpnService.ACTION_START,
                     )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(startIntent)
-                    } else {
-                        startService(startIntent)
-                    }
+                    TunnelLaunchHelper.startServiceIntent(this, startIntent)
                 } else {
                     val appIntent = Intent(this, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)

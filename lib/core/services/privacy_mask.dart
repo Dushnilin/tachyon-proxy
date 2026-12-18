@@ -188,6 +188,9 @@ class PrivacyMask {
     if (val is List) {
       return val.map(redactJsonValue).toList();
     }
+    if (val is String) {
+      return redactLogLine(val);
+    }
     return val;
   }
 }

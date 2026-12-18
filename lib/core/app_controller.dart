@@ -11,14 +11,18 @@ import 'package:flutter/foundation.dart';
 import 'l10n/app_locale.dart';
 import 'models/app_rules.dart';
 import 'models/runtime_config.dart';
+import 'models/strategy_inspector_models.dart';
 import 'models/tunnel_state.dart';
+import 'services/cancellation_token.dart';
 import 'services/core_bridge.dart';
 import 'services/device_enroll_crypto.dart';
 import 'services/device_enrollment_service.dart';
 import 'services/dns_benchmark.dart';
 import 'services/link_parser.dart';
 import 'services/lists_repository.dart';
+import 'services/privacy_mask.dart';
 import 'services/settings_store.dart';
+import 'services/strategy_inspector_service.dart';
 import 'services/support_bundle.dart';
 import 'services/transfer_ticket.dart';
 import 'services/warp_provisioner.dart';
@@ -152,10 +156,20 @@ class AppController extends ChangeNotifier {
   bool _scanningMtu = false;
   String _mtuScanStatus = '';
 
-  /// Автоподбор рецепта DPI (Desync).
+  /// Автоподбор рецепта десинхронизации (Desync).
   bool _testingDesync = false;
   String _desyncTestStatus = '';
   List<DesyncScanEntry> _desyncScanResults = const [];
+
+  /// Объединённый инспектор пути и подборщик стратегий.
+  bool _runningStrategyInspector = false;
+  StrategyInspectorProgress _strategyInspectorProgress =
+      const StrategyInspectorProgress.idle();
+  StrategyInspectorReport? _strategyInspectorReport;
+  List<StrategyInspectorReport> _inspectorHistory = const [];
+  bool _inspectorHistoryLoaded = false;
+  String _strategyInspectorError = '';
+  CancellationToken? _strategyInspectorToken;
 
   /// Состояние мульти-сервисного URL-тест балансировщика (`youtube`, `telegram`, `discord`, `instagram`, `openai`, `https`).
   final Map<String, ServiceBalancerStatus> _serviceBalancerStatus = {};
@@ -207,7 +221,7 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.2.7';
+  static const String appVersion = '0.2.8';
 
   /// Возвращает `true`, если строка является поддерживаемой зашифрованной ссылкой подписки.
   static bool isEncryptedSubscriptionLink(String raw) {
@@ -275,6 +289,47 @@ class AppController extends ChangeNotifier {
   String _lastOfflineAckUri = '';
   String _lastOfflineAckJson = '';
 
+  RootProbeInfo? _rootProbe;
+  bool _probingRoot = false;
+  bool _forceVpnFallbackThisSession = false;
+
+  bool _updatingSubscriptions = false;
+  int _subscriptionsUpdateDone = 0;
+  int _subscriptionsUpdateTotal = 0;
+  String _subscriptionsUpdateLabel = '';
+  CancellationToken? _subsCancelToken;
+
+  bool _updatingResources = false;
+  int _resourcesUpdateDone = 0;
+  int _resourcesUpdateTotal = 0;
+  String _resourcesUpdateLabel = '';
+  CancellationToken? _resourcesCancelToken;
+
+  RootProbeInfo? get rootProbe => _rootProbe;
+  bool get probingRoot => _probingRoot;
+
+  String get effectiveTunnelMode {
+    if (!Platform.isAndroid || _settings.proxyOnly || _forceVpnFallbackThisSession) {
+      return 'vpn';
+    }
+    return _settings.tunnelMode;
+  }
+
+  bool get _useRootDataplane =>
+      effectiveTunnelMode == 'ebpf' || effectiveTunnelMode == 'tproxy';
+
+  bool get updatingSubscriptions => _updatingSubscriptions || _loadingSubscription;
+  int get subscriptionsUpdateDone => _subscriptionsUpdateDone;
+  int get subscriptionsUpdateTotal => _subscriptionsUpdateTotal;
+  String get subscriptionsUpdateLabel => _subscriptionsUpdateLabel;
+  bool get subscriptionsUpdateCancelRequested => _subsCancelToken?.isCancelled ?? false;
+
+  bool get updatingResources => _updatingResources;
+  int get resourcesUpdateDone => _resourcesUpdateDone;
+  int get resourcesUpdateTotal => _resourcesUpdateTotal;
+  String get resourcesUpdateLabel => _resourcesUpdateLabel;
+  bool get resourcesUpdateCancelRequested => _resourcesCancelToken?.isCancelled ?? false;
+
   DeviceEnrollmentService get deviceEnrollment => _deviceEnrollment;
   EnrolledDeviceSession? get enrolledSession => _deviceEnrollment.session;
   PendingEnrollmentState? get pendingEnrollment => _deviceEnrollment.pending;
@@ -333,6 +388,13 @@ class AppController extends ChangeNotifier {
   bool get testingDesync => _testingDesync;
   String get desyncTestStatus => _desyncTestStatus;
   List<DesyncScanEntry> get desyncScanResults => _desyncScanResults;
+  bool get runningStrategyInspector => _runningStrategyInspector;
+  StrategyInspectorProgress get strategyInspectorProgress =>
+      _strategyInspectorProgress;
+  StrategyInspectorReport? get strategyInspectorReport =>
+      _strategyInspectorReport;
+  List<StrategyInspectorReport> get inspectorHistory => _inspectorHistory;
+  String get strategyInspectorError => _strategyInspectorError;
   Map<String, ServiceBalancerStatus> get serviceBalancerStatus => _serviceBalancerStatus;
   bool get probingMultiServices => _probingMultiServices;
   int? serviceServerPing(String serviceId, String profileId) =>
@@ -1204,6 +1266,11 @@ class AppController extends ChangeNotifier {
         serverName: currentServer,
         mtu: config.effectiveTunMtu,
         proxyOnly: _settings.proxyOnly,
+        tunnelMode: effectiveTunnelMode,
+        bypassLan: _settings.bypassLan,
+        rootDnsHijack: _settings.rootDnsHijack,
+        rootUdpProxy: _settings.rootUdpProxy,
+        rootFallback: _settings.rootFallbackToVpn,
       );
       if (_disposed || error != null) {
         if (!_disposed && error != null) {
@@ -2063,7 +2130,10 @@ class AppController extends ChangeNotifier {
   }
 
   /// Загружает содержимое подписки по сети, парсит серверы и кладёт в профили.
-  Future<int> fetchSubscription(String subId) async {
+  Future<int> fetchSubscription(
+    String subId, {
+    CancellationToken? cancelToken,
+  }) async {
     final enrolled = _deviceEnrollment.session;
     if (enrolled != null && subId == deviceSubEntryId(enrolled.deviceId)) {
       final ok = await syncEnrolledDeviceProfile();
@@ -2072,13 +2142,19 @@ class AppController extends ChangeNotifier {
     }
     final sub = _settings.subscriptions.where((s) => s.id == subId).firstOrNull;
     if (sub == null || sub.url.isEmpty) return 0;
+    final token = cancelToken ?? (_subsCancelToken ??= CancellationToken());
+    final ownsToken = cancelToken == null && identical(_subsCancelToken, token);
+    if (token.isCancelled) return 0;
+
     if (sub.isCombinedGroup) {
       try {
         var total = 0;
         for (final memberId in sub.mergedSubscriptionIds) {
+          if (token.isCancelled) return 0;
           if (memberId == '__standalone__' || memberId == subId) continue;
-          total += await fetchSubscription(memberId);
+          total += await fetchSubscription(memberId, cancelToken: token);
         }
+        if (token.isCancelled) return 0;
         final allGroupProfiles = _settings.profilesForSubscription(subId);
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         await _update(
@@ -2091,9 +2167,14 @@ class AppController extends ChangeNotifier {
         );
         return total > 0 ? total : allGroupProfiles.length;
       } catch (e) {
+        if (token.isCancelled) return 0;
         _lastError = 'Сбой обновления группы: $e';
         notifyListeners();
         return 0;
+      } finally {
+        if (ownsToken && identical(_subsCancelToken, token)) {
+          _subsCancelToken = null;
+        }
       }
     }
     if (sub.isFptnToken) {
@@ -2101,6 +2182,7 @@ class AppController extends ChangeNotifier {
       _lastError = '';
       notifyListeners();
       try {
+        if (token.isCancelled) return 0;
         return await importFptnToken(
           sub.url,
           customName: sub.name,
@@ -2111,10 +2193,14 @@ class AppController extends ChangeNotifier {
           selectBalancer: false,
         );
       } catch (e) {
+        if (token.isCancelled) return 0;
         _lastError = 'Сбой разбора токена FPTN: $e';
         return 0;
       } finally {
         _loadingSubscription = false;
+        if (ownsToken && identical(_subsCancelToken, token)) {
+          _subsCancelToken = null;
+        }
         notifyListeners();
       }
     }
@@ -2217,24 +2303,32 @@ class AppController extends ChangeNotifier {
       }
 
       Future<void> tryHttpCascade({required bool viaProxy}) async {
-        if (fresh.isNotEmpty) return;
+        if (fresh.isNotEmpty || token.isCancelled) return;
         final client = HttpClient()
           ..connectionTimeout = Duration(seconds: viaProxy ? 10 : 15)
           ..badCertificateCallback = ((cert, host, port) => true);
         if (viaProxy) {
           client.findProxy = (_) => 'PROXY 127.0.0.1:2080';
         }
+        void abortSubClient() {
+          try {
+            client.close(force: true);
+          } catch (_) {}
+        }
+
+        token.onCancel(abortSubClient);
         try {
           (List<Profile>, HttpClientResponse, String)? degradedBest;
           var networkErrors = 0;
           var hwidSupported = true;
           for (final ua in userAgents) {
-            if (fresh.isNotEmpty) break;
+            if (fresh.isNotEmpty || token.isCancelled) break;
             try {
               var currentUrl = targetSubUrl;
               final initialUri = Uri.tryParse(currentUrl);
               HttpClientResponse? attemptResp;
               for (var redirect = 0; redirect < 6; redirect++) {
+                if (token.isCancelled) break;
                 final uri = Uri.tryParse(currentUrl);
                 if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
                   break;
@@ -2460,6 +2554,7 @@ class AppController extends ChangeNotifier {
             fetchedBody = degradedBest.$3;
           }
         } finally {
+          token.removeListener(abortSubClient);
           client.close(force: false);
         }
       }
@@ -2479,19 +2574,27 @@ class AppController extends ChangeNotifier {
             await _waitForLocalProxyReady(timeout: Duration(milliseconds: waitMs));
         if (proxyReady) {
           await tryHttpCascade(viaProxy: true);
-          if (fresh.isEmpty) {
+          if (token.isCancelled) return 0;
+
+      if (fresh.isEmpty) {
             await tryNativeFetch();
           }
-          if (fresh.isEmpty) {
+          if (token.isCancelled) return 0;
+
+      if (fresh.isEmpty) {
             await tryHttpCascade(viaProxy: false);
           }
         } else {
           await tryNativeFetch();
-          if (fresh.isEmpty) {
+          if (token.isCancelled) return 0;
+
+      if (fresh.isEmpty) {
             await tryHttpCascade(viaProxy: false);
           }
         }
       }
+
+      if (token.isCancelled) return 0;
 
       if (fresh.isEmpty) {
         if (lastStatusCode != 200 && lastStatusCode != 0) {
@@ -2695,13 +2798,74 @@ class AppController extends ChangeNotifier {
       _lastError = '';
       return scopedFresh.length;
     } catch (e) {
+      if (token.isCancelled) {
+        return 0;
+      }
       _lastError = 'Сбой сети: $e';
       notifyListeners();
       return 0;
     } finally {
       _loadingSubscription = false;
+      if (ownsToken && identical(_subsCancelToken, token)) {
+        _subsCancelToken = null;
+      }
       notifyListeners();
     }
+  }
+
+  /// Отменяет текущее обновление подписок.
+  void cancelSubscriptionsUpdate() {
+    final token = _subsCancelToken;
+    if (token != null && !token.isCancelled) {
+      token.cancel();
+      notifyListeners();
+    }
+  }
+
+  /// Последовательно обновляет все включённые подписки с отслеживанием прогресса и отменой.
+  Future<int> refreshAllSubscriptions() async {
+    if (_updatingSubscriptions || _loadingSubscription) return 0;
+    final enrolled = _deviceEnrollment.session;
+    final enrolledSubId = enrolled != null ? deviceSubEntryId(enrolled.deviceId) : '';
+    final targets = _settings.visibleSubscriptions.where((s) {
+      if (!s.enabled || s.isCombinedGroup) return false;
+      if (enrolledSubId.isNotEmpty && s.id == enrolledSubId) return true;
+      return s.url.trim().isNotEmpty;
+    }).toList(growable: false);
+    if (targets.isEmpty) return 0;
+
+    final token = CancellationToken();
+    _subsCancelToken = token;
+    _updatingSubscriptions = true;
+    _subscriptionsUpdateDone = 0;
+    _subscriptionsUpdateTotal = targets.length;
+    _subscriptionsUpdateLabel = '';
+    _lastError = '';
+    notifyListeners();
+
+    var totalServers = 0;
+    try {
+      for (final sub in targets) {
+        if (token.isCancelled) break;
+        _subscriptionsUpdateLabel = sub.name.isNotEmpty
+            ? sub.name
+            : (Uri.tryParse(sub.url)?.host ?? sub.id);
+        notifyListeners();
+        final count = await fetchSubscription(sub.id, cancelToken: token);
+        if (token.isCancelled) break;
+        totalServers += count;
+        _subscriptionsUpdateDone++;
+        notifyListeners();
+      }
+    } finally {
+      _updatingSubscriptions = false;
+      if (identical(_subsCancelToken, token)) {
+        _subsCancelToken = null;
+      }
+      _subscriptionsUpdateLabel = '';
+      notifyListeners();
+    }
+    return totalServers;
   }
 
   /// Редактирует подписку (URL, название, HWID, привязку к сети, фильтры или интервал) и обновляет её.
@@ -3205,10 +3369,11 @@ class AppController extends ChangeNotifier {
   }
 
   /// Обновляет каталог списков и подтягивает описание на диск.
-  Future<void> refreshLists() async {
+  Future<void> refreshLists({CancellationToken? cancelToken}) async {
     _lastError = '';
     try {
-      final catalog = await lists.refreshCatalog();
+      final catalog = await lists.refreshCatalog(cancelToken: cancelToken);
+      cancelToken?.throwIfCancelled();
       final existing = {
         for (final set in _settings.ruleSets) set.id: set,
       };
@@ -3229,17 +3394,29 @@ class AppController extends ChangeNotifier {
         );
       }
       await _update(_settings.copyWith(ruleSets: merged));
+    } on OperationCancelledException {
+      return;
     } catch (error) {
+      if (cancelToken?.isCancelled == true) return;
       _lastError = 'каталог списков недоступен: $error';
       notifyListeners();
     }
   }
 
   /// Скачивает список правил.
-  Future<void> downloadList(String id) async {
+  Future<void> downloadList(
+    String id, {
+    CancellationToken? cancelToken,
+  }) async {
     _lastError = '';
     notifyListeners();
-    final result = await lists.download(id);
+    final String result;
+    try {
+      result = await lists.download(id, cancelToken: cancelToken);
+    } on OperationCancelledException {
+      return;
+    }
+    if (cancelToken?.isCancelled == true) return;
     if (result.startsWith('/') || result.contains(RegExp(r'^[A-Z]:'))) {
       final size = await lists.sizeOf(id);
       final sets = _settings.ruleSets.map((set) {
@@ -3255,6 +3432,89 @@ class AppController extends ChangeNotifier {
       _lastError = result;
       notifyListeners();
     }
+  }
+
+  /// Отменяет текущее обновление каталога и списков правил (.trs).
+  void cancelResourcesUpdate() {
+    final token = _resourcesCancelToken;
+    if (token != null && !token.isCancelled) {
+      token.cancel();
+      notifyListeners();
+    }
+  }
+
+  /// Обновляет каталог и все активные/скачанные списки правил (.trs) с прогрессом и отменой.
+  Future<int> refreshAllResources() async {
+    if (_updatingResources) return 0;
+    final token = CancellationToken();
+    _resourcesCancelToken = token;
+    _updatingResources = true;
+    _resourcesUpdateDone = 0;
+    _resourcesUpdateTotal = 0;
+    _resourcesUpdateLabel = 'Каталог';
+    _lastError = '';
+    notifyListeners();
+
+    final updatedIds = <String>{};
+    try {
+      await refreshLists(cancelToken: token);
+      if (token.isCancelled) return 0;
+
+      final targetSet = <String>{};
+      for (final s in _settings.ruleSets) {
+        final f = File(lists.pathFor(s.id));
+        if (s.enabled || f.existsSync()) {
+          targetSet.add(s.id);
+        }
+      }
+      if (targetSet.isEmpty) {
+        targetSet.addAll(_collectRequiredListIds());
+      }
+      final targets = targetSet.toList(growable: false);
+      _resourcesUpdateTotal = targets.length;
+      notifyListeners();
+
+      for (final id in targets) {
+        if (token.isCancelled) break;
+        final title = _settings.ruleSets
+                .where((s) => s.id == id)
+                .firstOrNull
+                ?.title ??
+            id;
+        _resourcesUpdateLabel = title.isNotEmpty ? title : id;
+        notifyListeners();
+        final prevUpdatedAt = _settings.ruleSets
+                .where((s) => s.id == id)
+                .firstOrNull
+                ?.updatedAt ??
+            0;
+        await downloadList(id, cancelToken: token);
+        if (token.isCancelled) break;
+        final nextUpdatedAt = _settings.ruleSets
+                .where((s) => s.id == id)
+                .firstOrNull
+                ?.updatedAt ??
+            0;
+        if (nextUpdatedAt != prevUpdatedAt) {
+          updatedIds.add(id);
+        }
+        _resourcesUpdateDone++;
+        notifyListeners();
+      }
+      if (!token.isCancelled && updatedIds.isNotEmpty) {
+        _scheduleOrRunListRestart(updatedIds);
+      }
+    } on OperationCancelledException {
+      return updatedIds.length;
+    } finally {
+      _updatingResources = false;
+      if (identical(_resourcesCancelToken, token)) {
+        _resourcesCancelToken = null;
+      }
+      _resourcesUpdateLabel = '';
+      notifyListeners();
+    }
+    return updatedIds.length;
   }
 
   /// Приватный каталог: кэш подписок. Заполняется при загрузке.
@@ -3289,7 +3549,8 @@ class AppController extends ChangeNotifier {
       serviceRoutes: _settings.serviceRoutes,
       customRules: _settings.customRules,
       allowLan: _settings.allowLan,
-      proxyOnly: _settings.proxyOnly,
+      proxyOnly: _settings.proxyOnly || _useRootDataplane,
+      enableLocalDns: _useRootDataplane && _settings.rootDnsHijack,
       detourProfile: _settings.detourProfile,
       extraProfiles: _settings.visibleProfiles,
       proxyTlsFragment: _settings.proxyTlsFragment,
@@ -3314,7 +3575,7 @@ class AppController extends ChangeNotifier {
   }
 
   /// Поднимает или опускает туннель.
-  Future<void> toggleTunnel() async {
+  Future<void> toggleTunnel({bool fromFallback = false}) async {
     if (_tunnel.status.isBusy) return;
 
     if (_tunnel.status.isActive || _tunnel.isPausedByWifi) {
@@ -3349,6 +3610,28 @@ class AppController extends ChangeNotifier {
       );
       notifyListeners();
       return;
+    }
+
+    if (!fromFallback) {
+      _forceVpnFallbackThisSession = false;
+    }
+
+    if (_useRootDataplane) {
+      final probe = await probeRoot();
+      if (!probe.rootAvailable) {
+        if (_settings.rootFallbackToVpn) {
+          _forceVpnFallbackThisSession = true;
+          notifyListeners();
+        } else {
+          final reason = probe.reason.isNotEmpty
+              ? probe.reason
+              : 'root-доступ не предоставлен';
+          _lastError = reason;
+          _tunnel = _tunnel.copyWith(status: VpnStatus.failed, error: reason);
+          notifyListeners();
+          return;
+        }
+      }
     }
 
     _activeBalancerWinner = null;
@@ -3393,6 +3676,11 @@ class AppController extends ChangeNotifier {
       serverName: currentServer,
       mtu: config.effectiveTunMtu,
       proxyOnly: _settings.proxyOnly,
+      tunnelMode: effectiveTunnelMode,
+      bypassLan: _settings.bypassLan,
+      rootDnsHijack: _settings.rootDnsHijack,
+      rootUdpProxy: _settings.rootUdpProxy,
+      rootFallback: _settings.rootFallbackToVpn,
     );
     if (error != null) {
       _activeConfigTrsIds = const {};
@@ -5089,6 +5377,80 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> setBroadcastControl(bool value) =>
+      _update(_settings.copyWith(broadcastControl: value));
+
+  Future<void> setBypassLan(bool value) async {
+    await _update(_settings.copyWith(bypassLan: value));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setTunnelMode(String mode) async {
+    final norm = switch (mode.trim().toLowerCase()) {
+      'ebpf' => 'ebpf',
+      'tproxy' => 'tproxy',
+      _ => 'vpn',
+    };
+    _forceVpnFallbackThisSession = false;
+    final nextProxyOnly = norm == 'vpn' ? _settings.proxyOnly : false;
+    await _update(
+      _settings.copyWith(
+        tunnelMode: norm,
+        proxyOnly: nextProxyOnly,
+      ),
+    );
+    if (norm != 'vpn' && Platform.isAndroid) {
+      unawaited(probeRoot());
+    }
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setRootDnsHijack(bool value) async {
+    await _update(_settings.copyWith(rootDnsHijack: value));
+    if (_tunnel.status.isActive && _useRootDataplane) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setRootUdpProxy(bool value) async {
+    await _update(_settings.copyWith(rootUdpProxy: value));
+    if (_tunnel.status.isActive && _useRootDataplane) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  Future<void> setRootFallbackToVpn(bool value) =>
+      _update(_settings.copyWith(rootFallbackToVpn: value));
+
+  Future<RootProbeInfo> probeRoot() async {
+    if (!Platform.isAndroid) {
+      const unsupported = RootProbeInfo.unsupported('доступно только на Android');
+      _rootProbe = unsupported;
+      notifyListeners();
+      return unsupported;
+    }
+    if (_probingRoot && _rootProbe != null) return _rootProbe!;
+    _probingRoot = true;
+    notifyListeners();
+    try {
+      final info = await bridge.probeRoot();
+      _rootProbe = info;
+      return info;
+    } finally {
+      _probingRoot = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> cleanupRootRules() async {
+    if (!Platform.isAndroid) return false;
+    return bridge.rootCleanup();
+  }
+
   Future<void> setSmartFailover(bool value) =>
       _update(_settings.copyWith(smartFailover: value));
 
@@ -6223,6 +6585,26 @@ class AppController extends ChangeNotifier {
         if (_settings.subscriptions.isNotEmpty) {
           await fetchSubscription(_settings.subscriptions.first.id);
         }
+      case 'subscriptions_update':
+        unawaited(refreshAllSubscriptions());
+      case 'subscriptions_update_cancel':
+        cancelSubscriptionsUpdate();
+      case 'resources_update':
+        unawaited(refreshAllResources());
+      case 'resources_update_cancel':
+        cancelResourcesUpdate();
+      case 'fallback_to_vpn':
+        if (Platform.isAndroid &&
+            _settings.rootFallbackToVpn &&
+            !_forceVpnFallbackThisSession) {
+          _forceVpnFallbackThisSession = true;
+          notifyListeners();
+          if (_tunnel.status.isActive) {
+            await _restartActiveTunnel();
+          } else if (!_tunnel.status.isBusy) {
+            await toggleTunnel(fromFallback: true);
+          }
+        }
       case 'network_restored':
         unawaited(_onNetworkRestored());
       case 'network_changed':
@@ -7197,7 +7579,11 @@ class AppController extends ChangeNotifier {
       await _clashApiJson(
         'POST',
         '/tachyon/desync/domains',
-        body: <String, dynamic>{'domain': domain.trim(), 'recipe_id': recipeId},
+        body: <String, dynamic>{
+          'host': domain.trim(),
+          'action': 'pin',
+          'recipe_id': recipeId,
+        },
       ) !=
       null;
 
@@ -7254,11 +7640,14 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<Map<String, dynamic>?> loadCrashReport() => bridge.crashReport();
+
   String buildSupportBundle({
     Map<String, dynamic>? health,
     Map<String, dynamic>? leakAudit,
     Map<String, dynamic>? memoryStats,
     List<dynamic>? flightEntries,
+    Map<String, dynamic>? crashReport,
   }) =>
       SupportBundleBuilder.buildJson(
         appVersion: installedAppVersion,
@@ -7270,6 +7659,7 @@ class AppController extends ChangeNotifier {
         leakAudit: leakAudit,
         memoryStats: memoryStats,
         flightEntries: flightEntries,
+        crashReport: crashReport,
       );
 
   /// Список установленных приложений.
@@ -7950,7 +8340,8 @@ class AppController extends ChangeNotifier {
       serviceRoutes: _settings.serviceRoutes,
       customRules: _settings.customRules,
       allowLan: _settings.allowLan,
-      proxyOnly: _settings.proxyOnly,
+      proxyOnly: _settings.proxyOnly || _useRootDataplane,
+      enableLocalDns: _useRootDataplane && _settings.rootDnsHijack,
       detourProfile: _settings.detourProfile,
       extraProfiles: parsed,
       proxyTlsFragment: _settings.proxyTlsFragment,
@@ -8145,7 +8536,7 @@ class AppController extends ChangeNotifier {
               'Установлен режим маркировки: AutoTTL',
               'Applied fooling mode: AutoTTL',
             );
-      return bestFooling;
+    return bestFooling;
     } finally {
       if (_settings.routingMode != prevMode) {
         await _update(_settings.copyWith(routingMode: prevMode));
@@ -8154,12 +8545,618 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Объединённый Инспектор пути и подборщик стратегий
+  // -------------------------------------------------------------------------
+
+  Future<ClashApiResult> _clashApiRequest(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    Duration timeout = const Duration(seconds: 3),
+    CancellationToken? token,
+  }) async {
+    token?.throwIfCancelled();
+    final client = HttpClient()..connectionTimeout = timeout;
+    void cancelCb() => client.close(force: true);
+    token?.onCancel(cancelCb);
+    try {
+      final uri = _clashHttpUri(path);
+      final req = await client.openUrl(method, uri).timeout(timeout);
+      req.headers.set('Accept', 'application/json');
+      if (body != null) {
+        req.headers.set('Content-Type', 'application/json; charset=utf-8');
+        req.write(jsonEncode(body));
+      }
+      final resp = await req.close().timeout(timeout);
+      final text = await resp.transform(utf8.decoder).join().timeout(timeout);
+      token?.throwIfCancelled();
+      Map<String, dynamic>? jsonMap;
+      if (text.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is Map<String, dynamic>) {
+            jsonMap = decoded;
+          } else if (decoded is Map) {
+            jsonMap = Map<String, dynamic>.from(decoded);
+          } else if (decoded is List) {
+            jsonMap = <String, dynamic>{'items': decoded};
+          }
+        } catch (_) {}
+      }
+      return ClashApiResult(statusCode: resp.statusCode, json: jsonMap);
+    } on OperationCancelledException {
+      rethrow;
+    } catch (e) {
+      return ClashApiResult(statusCode: 0, error: e.toString());
+    } finally {
+      token?.removeListener(cancelCb);
+      client.close(force: true);
+    }
+  }
+
+  Future<void> loadInspectorHistory({bool force = false}) async {
+    if (_inspectorHistoryLoaded && !force) return;
+    _inspectorHistoryLoaded = true;
+    final raw = await store.loadInspectorHistory();
+    if (_disposed) return;
+    final parsed = <StrategyInspectorReport>[];
+    for (final item in raw) {
+      try {
+        parsed.add(StrategyInspectorReport.fromJson(item));
+      } catch (_) {}
+    }
+    _inspectorHistory = parsed;
+    _strategyInspectorReport ??= parsed.firstOrNull;
+    notifyListeners();
+  }
+
+  Future<void> clearInspectorHistory() async {
+    _inspectorHistory = const [];
+    _strategyInspectorReport = null;
+    notifyListeners();
+    await store.clearInspectorHistory();
+  }
+
+  void selectInspectorHistoryReport(StrategyInspectorReport report) {
+    _strategyInspectorReport = report;
+    _strategyInspectorError = '';
+    notifyListeners();
+  }
+
+  void cancelStrategyInspector() {
+    _strategyInspectorToken?.cancel();
+  }
+
+  Future<bool> _ensureTunnelForInspector() async {
+    if (_tunnel.status.isActive) return true;
+    final hasNodes = _settings.profiles.isNotEmpty ||
+        _settings.subscriptions.any((s) => s.enabled && s.url.trim().isNotEmpty);
+    if (!hasNodes &&
+        !_settings.desync.enabled &&
+        _settings.routingMode != RoutingMode.desync) {
+      await _update(
+        _settings.copyWith(
+          desync: _settings.desync.copyWith(enabled: true),
+        ),
+      );
+    }
+    await toggleTunnel();
+    await _waitForLocalProxyReady();
+    return _tunnel.status.isActive;
+  }
+
+  Future<({bool ok, bool verified32k, int rttMs, int goodputBps})>
+      _probeBytesViaCore(
+    String url, {
+    Duration timeout = const Duration(milliseconds: 2800),
+    CancellationToken? token,
+  }) async {
+    token?.throwIfCancelled();
+    final client = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = const Duration(seconds: 1)
+      ..badCertificateCallback = (_, _, _) => true;
+    if (_tunnel.status.isActive) {
+      client.findProxy = (_) => 'PROXY 127.0.0.1:2080';
+    }
+    void cancelCb() => client.close(force: true);
+    token?.onCancel(cancelCb);
+    final sw = Stopwatch()..start();
+    try {
+      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+      req.headers.set('Cache-Control', 'no-cache');
+      req.headers.set('Connection', 'close');
+      req.headers.set('Accept-Encoding', 'identity');
+      final resp = await req.close().timeout(timeout);
+      var bytes = 0;
+      await for (final chunk in resp.timeout(timeout)) {
+        token?.throwIfCancelled();
+        bytes += chunk.length;
+        if (bytes >= 33 * 1024) break;
+      }
+      sw.stop();
+      final elapsedMs = sw.elapsedMilliseconds.clamp(1, 60000);
+      final ok = resp.statusCode > 0 && resp.statusCode < 500;
+      final goodputBps = bytes > 0 ? ((bytes * 8) * 1000) ~/ elapsedMs : 0;
+      return (
+        ok: ok,
+        verified32k: ok && bytes >= 28672,
+        rttMs: ok ? elapsedMs : 0,
+        goodputBps: goodputBps,
+      );
+    } on OperationCancelledException {
+      rethrow;
+    } catch (_) {
+      return (ok: false, verified32k: false, rttMs: 0, goodputBps: 0);
+    } finally {
+      token?.removeListener(cancelCb);
+      client.close(force: true);
+    }
+  }
+
+  Future<List<StrategyCandidateResult>> _compatProbeStrategies({
+    required List<TargetAuditResult> targets,
+    required List<
+            ({String preset, String fooling, String label, bool tlsrecFirst})>
+        candidates,
+    required InspectorProgressCallback onProgress,
+    required CancellationToken token,
+  }) async {
+    final prevRoutingMode = _settings.routingMode;
+    final prevDesync = _settings.desync;
+    final results = <StrategyCandidateResult>[];
+    var changedConfig = false;
+
+    try {
+      for (var i = 0; i < candidates.length; i++) {
+        token.throwIfCancelled();
+        final item = candidates[i];
+        onProgress(StrategyInspectorProgress(
+          phase: InspectorPhase.strategySweep,
+          step: i + 1,
+          total: candidates.length,
+          message:
+              'Совместимый подбор [${i + 1}/${candidates.length}]: ${item.label}...',
+          fraction: 0.45 + 0.50 * ((i + 1) / candidates.length),
+        ));
+
+        changedConfig = true;
+        await _update(_settings.copyWith(
+          routingMode: RoutingMode.desync,
+          desync: _settings.desync.copyWith(
+            enabled: true,
+            preset: item.preset,
+            fooling: item.fooling,
+            tlsrecFirst: item.tlsrecFirst,
+            autoTune: false,
+          ),
+        ));
+        if (_tunnel.status.isActive) {
+          await _restartActiveTunnel();
+        } else {
+          await toggleTunnel();
+          await _waitForLocalProxyReady();
+        }
+        token.throwIfCancelled();
+
+        final passed = <String>[];
+        final failed = <String>[];
+        var v32 = 0;
+        var rttSum = 0;
+        var rttCnt = 0;
+        var bpsSum = 0;
+        var bpsCnt = 0;
+
+        for (final t in targets) {
+          token.throwIfCancelled();
+          final path = t.host == 'discord.com'
+              ? '/api/v9/experiments'
+              : (t.host == 'www.youtube.com' ? '/generate_204' : '/');
+          final probe = await _probeBytesViaCore(
+            'https://${t.host}:${t.port}$path',
+            timeout: const Duration(milliseconds: 2600),
+            token: token,
+          );
+          if (probe.ok) {
+            passed.add(t.host);
+            if (probe.verified32k) v32++;
+            if (probe.rttMs > 0) {
+              rttSum += probe.rttMs;
+              rttCnt++;
+            }
+            if (probe.goodputBps > 0) {
+              bpsSum += probe.goodputBps;
+              bpsCnt++;
+            }
+          } else {
+            failed.add(t.host);
+          }
+        }
+
+        results.add(StrategyCandidateResult(
+          key: 'c:${item.preset}:${item.fooling}',
+          preset: item.preset,
+          fooling: item.fooling,
+          tlsrecFirst: item.tlsrecFirst,
+          label: item.label,
+          rawMode: item.preset,
+          rawFooling: item.fooling,
+          passedHosts: passed,
+          failedHosts: failed,
+          verified32kCount: v32,
+          avgRttMs: rttCnt > 0 ? rttSum ~/ rttCnt : 0,
+          avgGoodputBps: bpsCnt > 0 ? bpsSum ~/ bpsCnt : 0,
+        ));
+      }
+      return results;
+    } finally {
+      if (changedConfig) {
+        await _update(_settings.copyWith(
+          routingMode: prevRoutingMode,
+          desync: prevDesync,
+        ));
+        if (_tunnel.status.isActive) {
+          await _restartActiveTunnel();
+        }
+      }
+    }
+  }
+
+  Future<StrategyInspectorReport?> runStrategyInspector({
+    required List<String> suiteIds,
+    String customTargets = '',
+    InspectorRunMode mode = InspectorRunMode.smart,
+    bool probeProtocols = true,
+    bool stream192k = false,
+    bool autoApplyBest = false,
+    bool autoStartTunnel = false,
+  }) async {
+    if (_runningStrategyInspector) return _strategyInspectorReport;
+
+    final token = CancellationToken();
+    _strategyInspectorToken = token;
+    _runningStrategyInspector = true;
+    _strategyInspectorError = '';
+    _strategyInspectorProgress = const StrategyInspectorProgress(
+      phase: InspectorPhase.networkProbes,
+      step: 0,
+      total: 1,
+      message: 'Подготовка инспектора пути...',
+      fraction: 0.02,
+    );
+    notifyListeners();
+
+    try {
+      await loadInspectorHistory();
+      if (autoStartTunnel &&
+          mode != InspectorRunMode.inspectOnly &&
+          !_tunnel.status.isActive) {
+        await _ensureTunnelForInspector();
+      }
+      final netType = await bridge.networkType();
+      _lastNetType = netType;
+      var rawAvailable = false;
+      try {
+        final rootInfo = await bridge.probeRoot();
+        rawAvailable = rootInfo.rootAvailable;
+      } catch (_) {}
+
+      final service = StrategyInspectorService(
+        clashRequest: _clashApiRequest,
+        isIos: Platform.isIOS,
+        coreVersion: _installedCoreVersion,
+        networkType: netType,
+        rawSocketsLikelyAvailable: rawAvailable,
+      );
+
+      final report = await service.runFull(
+        suiteIds: suiteIds,
+        customTargets: customTargets,
+        runMode: mode,
+        probeProtocols: probeProtocols,
+        stream192k: stream192k,
+        tunnelActive: _tunnel.status.isActive,
+        compatProbe: _compatProbeStrategies,
+        onProgress: (p) {
+          if (_disposed) return;
+          _strategyInspectorProgress = p;
+          notifyListeners();
+        },
+        onPartialReport: (partial) {
+          if (_disposed) return;
+          _strategyInspectorReport = partial;
+          notifyListeners();
+        },
+        token: token,
+      );
+
+      if (_disposed) return report;
+      _strategyInspectorReport = report;
+      _inspectorHistory = [
+        report,
+        ..._inspectorHistory.where((h) => h.id != report.id),
+      ].take(20).toList(growable: false);
+      unawaited(store.saveInspectorHistory(
+        _inspectorHistory.map((e) => e.toJson()).toList(growable: false),
+      ));
+
+      if (autoApplyBest && report.bestStrategy != null) {
+        await applyStrategyInspectorCandidate(
+          report.bestStrategy!,
+          pinDomains: report.coreSupportsDesyncApi,
+          ttlCalibration: report.ttlCalibration,
+        );
+      }
+      return report;
+    } on OperationCancelledException {
+      _strategyInspectorProgress = StrategyInspectorProgress(
+        phase: InspectorPhase.cancelled,
+        step: _strategyInspectorProgress.step,
+        total: _strategyInspectorProgress.total,
+        message: 'Проверка остановлена пользователем',
+        fraction: _strategyInspectorProgress.fraction,
+      );
+      return _strategyInspectorReport;
+    } catch (e) {
+      _strategyInspectorError = e.toString();
+      _strategyInspectorProgress = const StrategyInspectorProgress(
+        phase: InspectorPhase.failed,
+        step: 0,
+        total: 1,
+        message: 'Ошибка инспектора',
+        fraction: 0.0,
+      );
+      return _strategyInspectorReport;
+    } finally {
+      _runningStrategyInspector = false;
+      if (identical(_strategyInspectorToken, token)) {
+        _strategyInspectorToken = null;
+      }
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Запускает туннель (если остановлен) и выполняет Фазу 2 подбора поверх текущего отчёта.
+  Future<StrategyInspectorReport?> runStrategyPickerForCurrentReport({
+    InspectorRunMode mode = InspectorRunMode.smart,
+    bool stream192k = false,
+    bool autoApplyBest = false,
+  }) async {
+    final existing = _strategyInspectorReport;
+    if (existing == null || _runningStrategyInspector) return existing;
+
+    final token = CancellationToken();
+    _strategyInspectorToken = token;
+    _runningStrategyInspector = true;
+    _strategyInspectorError = '';
+    _strategyInspectorProgress = const StrategyInspectorProgress(
+      phase: InspectorPhase.strategySweep,
+      step: 0,
+      total: 1,
+      message: 'Запуск туннеля и переход к подбору стратегий...',
+      fraction: 0.45,
+    );
+    notifyListeners();
+
+    try {
+      final started = await _ensureTunnelForInspector();
+      if (!started) {
+        _strategyInspectorError = 'Не удалось запустить туннель для подбора';
+        return existing;
+      }
+      final netType = await bridge.networkType();
+      _lastNetType = netType;
+      var rawAvailable = false;
+      try {
+        final rootInfo = await bridge.probeRoot();
+        rawAvailable = rootInfo.rootAvailable;
+      } catch (_) {}
+
+      final service = StrategyInspectorService(
+        clashRequest: _clashApiRequest,
+        isIos: Platform.isIOS,
+        coreVersion: _installedCoreVersion,
+        networkType: netType,
+        rawSocketsLikelyAvailable: rawAvailable,
+      );
+
+      final report = await service.runSweepOnExistingReport(
+        existing,
+        runMode: mode,
+        stream192k: stream192k,
+        tunnelActive: _tunnel.status.isActive,
+        compatProbe: _compatProbeStrategies,
+        onProgress: (p) {
+          if (_disposed) return;
+          _strategyInspectorProgress = p;
+          notifyListeners();
+        },
+        onPartialReport: (partial) {
+          if (_disposed) return;
+          _strategyInspectorReport = partial;
+          notifyListeners();
+        },
+        token: token,
+      );
+
+      if (_disposed) return report;
+      _strategyInspectorReport = report;
+      _inspectorHistory = [
+        report,
+        ..._inspectorHistory.where((h) => h.id != report.id),
+      ].take(20).toList(growable: false);
+      unawaited(store.saveInspectorHistory(
+        _inspectorHistory.map((e) => e.toJson()).toList(growable: false),
+      ));
+
+      if (autoApplyBest && report.bestStrategy != null) {
+        await applyStrategyInspectorCandidate(
+          report.bestStrategy!,
+          pinDomains: report.coreSupportsDesyncApi,
+          ttlCalibration: report.ttlCalibration,
+        );
+      }
+      return report;
+    } on OperationCancelledException {
+      _strategyInspectorProgress = StrategyInspectorProgress(
+        phase: InspectorPhase.cancelled,
+        step: _strategyInspectorProgress.step,
+        total: _strategyInspectorProgress.total,
+        message: 'Подбор остановлен пользователем',
+        fraction: _strategyInspectorProgress.fraction,
+      );
+      return _strategyInspectorReport;
+    } catch (e) {
+      _strategyInspectorError = e.toString();
+      return _strategyInspectorReport;
+    } finally {
+      _runningStrategyInspector = false;
+      if (identical(_strategyInspectorToken, token)) {
+        _strategyInspectorToken = null;
+      }
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Применяет выбранную стратегию к `DesyncSettings` (и привязывает домены в AdaptiveBrain).
+  Future<void> applyStrategyInspectorCandidate(
+    StrategyCandidateResult candidate, {
+    bool pinDomains = true,
+    TtlCalibrationResult? ttlCalibration,
+    bool keepAutoTune = true,
+  }) async {
+    final netType = await bridge.networkType();
+    final nextFakeTtl =
+        (ttlCalibration != null && ttlCalibration.optimalTtl > 0)
+            ? ttlCalibration.optimalTtl
+            : _settings.desync.fakeTtl;
+
+    await _update(_settings.copyWith(
+      desync: _settings.desync.copyWith(
+        enabled: true,
+        preset: candidate.preset,
+        fooling: candidate.fooling,
+        tlsrecFirst: candidate.tlsrecFirst,
+        fakeTtl: nextFakeTtl,
+        autoTune: keepAutoTune,
+        wifiPreset:
+            netType == 'wifi' ? candidate.preset : _settings.desync.wifiPreset,
+        cellularPreset: netType == 'cellular'
+            ? candidate.preset
+            : _settings.desync.cellularPreset,
+      ),
+    ));
+
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+      if (pinDomains && candidate.recipeId != null) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        for (final host in candidate.passedHosts) {
+          await pinAdaptiveDesyncDomain(host, candidate.recipeId!);
+        }
+      }
+    }
+  }
+
+  /// Закрепляет в нативном AdaptiveBrain лучший `recipe_id` по каждому домену из отчёта.
+  Future<int> pinStrategyInspectorDomains(
+    StrategyInspectorReport report,
+  ) async {
+    if (!_tunnel.status.isActive) return 0;
+    var pinned = 0;
+    for (final t in report.targets) {
+      if (t.status == TargetAuditStatus.solvedByDesync &&
+          t.solvedByRecipeId != null) {
+        if (await pinAdaptiveDesyncDomain(t.host, t.solvedByRecipeId!)) {
+          pinned++;
+        }
+      }
+    }
+    return pinned;
+  }
+
+  /// Отключает QUIC на маршруте десинхронизации для принудительного перехода в TCP.
+  Future<void> applyStrategyInspectorQuicAction() async {
+    await _update(_settings.copyWith(
+      desync: _settings.desync.copyWith(
+        quicDesync: false,
+        quicMode: 'reject',
+      ),
+    ));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  /// Добавляет нерешённые домены в пользовательские правила маршрута `proxy`.
+  Future<int> routeInspectorDomainsToProxy(List<String> domains) async {
+    final list = List<CustomRule>.from(_settings.customRules);
+    var added = 0;
+    for (final raw in domains) {
+      final clean = raw.trim().toLowerCase();
+      if (clean.isEmpty) continue;
+      final exists = list.any(
+        (r) =>
+            r.value.trim().toLowerCase() == clean &&
+            r.action == 'proxy' &&
+            (r.type == 'domain_suffix' || r.type == 'domain'),
+      );
+      if (exists) continue;
+      list.add(CustomRule(
+        id: 'insp_${DateTime.now().millisecondsSinceEpoch}_${clean.hashCode.abs()}',
+        type: 'domain_suffix',
+        value: clean,
+        action: 'proxy',
+        enabled: true,
+      ));
+      added++;
+    }
+    if (added > 0) {
+      await _update(_settings.copyWith(customRules: list));
+      if (_tunnel.status.isActive) {
+        await _restartActiveTunnel();
+      }
+    }
+    return added;
+  }
+
+  /// Формирует компактный JSON-отчёт для экспорта с учётом `privacyMode`.
+  String exportInspectorReportJson(StrategyInspectorReport report) {
+    final rawMap = report.toCompactExportMap();
+    if (!_settings.privacyMode) {
+      return const JsonEncoder.withIndent('  ').convert(rawMap);
+    }
+    final maskedTargets = report.targets
+        .map((t) {
+          final m = t.toJson();
+          if (t.ip != null && t.ip!.isNotEmpty) {
+            m['ip'] = PrivacyMask.maskIp(t.ip!);
+          }
+          if (t.detail != null && t.detail!.isNotEmpty) {
+            m['detail'] = PrivacyMask.redactLogLine(t.detail!);
+          }
+          return m;
+        })
+        .toList(growable: false);
+    rawMap['targets'] = maskedTargets;
+    final redacted = PrivacyMask.redactJsonValue(rawMap);
+    return const JsonEncoder.withIndent('  ').convert(redacted);
+  }
+
   /// Приватный каталог приложения: туда кладутся списки правил.
   Future<String> filesDirectory() => bridge.filesDir();
 
   @override
   void dispose() {
     _disposed = true;
+    cancelStrategyInspector();
+    cancelSubscriptionsUpdate();
+    cancelResourcesUpdate();
     _pingCoalesceTimer?.cancel();
     _deferredListRestartTimer?.cancel();
     _deferredListRestartTimer = null;

@@ -7,6 +7,7 @@ import '../../app/widgets/route_target_picker.dart';
 import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
+import '../diagnostics/strategy_inspector_screen.dart';
 import '../profiles/profiles_tab.dart' show showCombinedGroupDialog;
 
 /// Экран правил: режим маршрутизации, свои правила и списки из каталога.
@@ -83,9 +84,17 @@ class _RulesTabState extends State<RulesTab> {
             icon: const Icon(Icons.add),
           ),
           IconButton(
-            tooltip: 'Обновить каталог',
-            onPressed: () => controller.refreshLists(),
-            icon: const Icon(Icons.refresh),
+            tooltip: controller.updatingResources
+                ? 'Отменить обновление списков'
+                : 'Обновить каталог и списки',
+            onPressed: controller.updatingResources
+                ? (controller.resourcesUpdateCancelRequested
+                    ? null
+                    : controller.cancelResourcesUpdate)
+                : () => controller.refreshAllResources(),
+            icon: Icon(
+              controller.updatingResources ? Icons.close_rounded : Icons.refresh,
+            ),
           ),
         ],
       ),
@@ -140,6 +149,53 @@ class _RulesTabState extends State<RulesTab> {
               ),
             ),
           ),
+          if (controller.updatingResources)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.sm),
+              child: HairlineCard(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: Space.md,
+                  vertical: Space.xs,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            controller.resourcesUpdateTotal > 0
+                                ? 'Обновление списков ${controller.resourcesUpdateDone}/${controller.resourcesUpdateTotal} · ${controller.resourcesUpdateLabel}'
+                                : 'Обновление: ${controller.resourcesUpdateLabel}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: tokens.muted,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: controller.resourcesUpdateCancelRequested
+                              ? null
+                              : controller.cancelResourcesUpdate,
+                          child: const Text('Отмена'),
+                        ),
+                      ],
+                    ),
+                    LinearProgressIndicator(
+                      value: controller.resourcesUpdateTotal > 0
+                          ? (controller.resourcesUpdateDone /
+                                  controller.resourcesUpdateTotal)
+                              .clamp(0.0, 1.0)
+                          : null,
+                      minHeight: 2,
+                    ),
+                  ],
+                ),
+              ),
+            ),
           Expanded(
             child: switch (_page) {
               _RulesSubPage.routes => ListView(
@@ -1417,6 +1473,24 @@ class _DesyncModeCard extends StatelessWidget {
             subtitle: 'Wi-Fi: ${desync.wifiPreset} · LTE: ${desync.cellularPreset}',
             value: controller.settings.perNetworkDesync,
             onChanged: controller.setPerNetworkDesync,
+          ),
+          const SizedBox(height: Space.xs),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const StrategyInspectorScreen(),
+                ),
+              ),
+              icon: const Icon(Icons.radar_rounded, size: 16),
+              label: Text(
+                AppLocale.tr(
+                  'Инспектор и подбор стратегий',
+                  'Path Inspector & Strategy Picker',
+                ),
+              ),
+            ),
           ),
           const SizedBox(height: Space.xs),
           Row(

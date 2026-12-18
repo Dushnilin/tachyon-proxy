@@ -19,12 +19,17 @@ class SettingsStore {
   File get _tmpFile => File('$directory/tachyon-settings.json.tmp');
   File get _wifiFile => File('$directory/tachyon-wifi.json');
   File get _wifiTmpFile => File('$directory/tachyon-wifi.json.tmp');
+  File get _automationFile => File('$directory/tachyon-automation.json');
+  File get _automationTmpFile => File('$directory/tachyon-automation.json.tmp');
+  File get _inspectorHistoryFile => File('$directory/tachyon-inspector-history.json');
+  File get _inspectorHistoryTmpFile => File('$directory/tachyon-inspector-history.json.tmp');
 
   Future<void> _writeChain = Future<void>.value();
   Timer? _debounceTimer;
   AppSettings? _pendingSettings;
   bool? _lastSavedHomeWifiMode;
   String? _lastSavedTrustedWifiJson;
+  bool? _lastSavedBroadcastControl;
 
   /// Читает настройки; при отсутствии файла — значения по умолчанию.
   Future<AppSettings> load() async {
@@ -36,6 +41,7 @@ class SettingsStore {
             jsonDecode(raw) as Map<String, dynamic>,
           );
           _syncWifiFileIfNeeded(parsed);
+          _syncAutomationFileIfNeeded(parsed);
           return parsed;
         }
       }
@@ -92,6 +98,27 @@ class SettingsStore {
       } catch (_) {}
     }
     await _syncWifiFileIfNeeded(settings);
+    await _syncAutomationFileIfNeeded(settings);
+  }
+
+  Future<void> _syncAutomationFileIfNeeded(AppSettings settings) async {
+    if (directory.isEmpty) return;
+    if (_lastSavedBroadcastControl == settings.broadcastControl &&
+        _automationFile.existsSync()) {
+      return;
+    }
+    _lastSavedBroadcastControl = settings.broadcastControl;
+    final payload = jsonEncode({
+      'broadcastControl': settings.broadcastControl,
+    });
+    try {
+      await _automationTmpFile.writeAsString(payload, flush: true);
+      await _automationTmpFile.rename(_automationFile.path);
+    } catch (_) {
+      try {
+        await _automationFile.writeAsString(payload, flush: true);
+      } catch (_) {}
+    }
   }
 
   Future<void> _syncWifiFileIfNeeded(AppSettings settings) async {
@@ -116,6 +143,68 @@ class SettingsStore {
         await _wifiFile.writeAsString(payload, flush: true);
       } catch (_) {}
     }
+  }
+
+  /// Загружает сохранённую историю запусков инспектора и подборщика стратегий.
+  Future<List<Map<String, dynamic>>> loadInspectorHistory() async {
+    if (directory.isEmpty) return const [];
+    try {
+      if (!await _inspectorHistoryFile.exists()) return const [];
+      final raw = await _inspectorHistoryFile.readAsString();
+      if (raw.trim().isEmpty) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final out = <Map<String, dynamic>>[];
+      for (final item in decoded) {
+        if (item is Map<String, dynamic>) {
+          out.add(item);
+        } else if (item is Map) {
+          out.add(item.map((k, v) => MapEntry(k.toString(), v)));
+        }
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Атомарно сохраняет историю запусков (до 20 последних отчётов).
+  Future<void> saveInspectorHistory(List<Map<String, dynamic>> items) {
+    final bounded = items.take(20).toList(growable: false);
+    _writeChain = _writeChain
+        .then((_) => _writeInspectorHistoryAtomically(bounded))
+        .catchError((_) {});
+    return _writeChain;
+  }
+
+  Future<void> _writeInspectorHistoryAtomically(
+    List<Map<String, dynamic>> items,
+  ) async {
+    if (directory.isEmpty) return;
+    final encoded = jsonEncode(items);
+    await _inspectorHistoryTmpFile.parent.create(recursive: true);
+    await _inspectorHistoryTmpFile.writeAsString(encoded, flush: true);
+    try {
+      await _inspectorHistoryTmpFile.rename(_inspectorHistoryFile.path);
+    } catch (_) {
+      await _inspectorHistoryFile.writeAsString(encoded, flush: true);
+      try {
+        await _inspectorHistoryTmpFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// Удаляет историю инспектора и подборщика стратегий.
+  Future<void> clearInspectorHistory() {
+    _writeChain = _writeChain.then((_) async {
+      if (directory.isEmpty) return;
+      for (final file in [_inspectorHistoryFile, _inspectorHistoryTmpFile]) {
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
+    }).catchError((_) {});
+    return _writeChain;
   }
 }
 
@@ -164,6 +253,12 @@ class AppSettings {
     this.language = 'ru',
     this.adBlockEnabled = false,
     this.autoSuppressUpstreamFakeIp = true,
+    this.broadcastControl = false,
+    this.bypassLan = true,
+    this.tunnelMode = 'vpn',
+    this.rootDnsHijack = true,
+    this.rootUdpProxy = true,
+    this.rootFallbackToVpn = true,
   });
 
   final List<Profile> profiles;
@@ -277,6 +372,24 @@ class AppSettings {
 
   /// Автоматически отключать локальный FakeIP при обнаружении FakeIP на роутере.
   final bool autoSuppressUpstreamFakeIp;
+
+  /// Разрешить внешнее управление через Android Broadcast intents (Tasker / ADB).
+  final bool broadcastControl;
+
+  /// Исключать локальные подсети и точку доступа (LAN / Hotspot) из перехвата.
+  final bool bypassLan;
+
+  /// Режим перехвата трафика на Android: `vpn`, `ebpf` или `tproxy`.
+  final String tunnelMode;
+
+  /// Перехват системного DNS (53) в локальный `dns-in` в root-режиме.
+  final bool rootDnsHijack;
+
+  /// Проксирование прочего UDP через локальный TPROXY-мост в root-режиме.
+  final bool rootUdpProxy;
+
+  /// Автоматический откат (`ebpf` -> `tproxy` -> `vpn`) при недоступности ядра/root.
+  final bool rootFallbackToVpn;
 
   static bool isFreeSubId(String subId) =>
       subId == 'free-warp' || subId == 'free-shard';
@@ -451,6 +564,12 @@ class AppSettings {
     String? language,
     bool? adBlockEnabled,
     bool? autoSuppressUpstreamFakeIp,
+    bool? broadcastControl,
+    bool? bypassLan,
+    String? tunnelMode,
+    bool? rootDnsHijack,
+    bool? rootUdpProxy,
+    bool? rootFallbackToVpn,
   }) {
     return AppSettings(
       profiles: profiles ?? this.profiles,
@@ -495,7 +614,21 @@ class AppSettings {
       adBlockEnabled: adBlockEnabled ?? this.adBlockEnabled,
       autoSuppressUpstreamFakeIp:
           autoSuppressUpstreamFakeIp ?? this.autoSuppressUpstreamFakeIp,
+      broadcastControl: broadcastControl ?? this.broadcastControl,
+      bypassLan: bypassLan ?? this.bypassLan,
+      tunnelMode: tunnelMode != null ? _normalizeTunnelMode(tunnelMode) : this.tunnelMode,
+      rootDnsHijack: rootDnsHijack ?? this.rootDnsHijack,
+      rootUdpProxy: rootUdpProxy ?? this.rootUdpProxy,
+      rootFallbackToVpn: rootFallbackToVpn ?? this.rootFallbackToVpn,
     );
+  }
+
+  static String _normalizeTunnelMode(String? raw) {
+    return switch (raw?.trim().toLowerCase()) {
+      'ebpf' => 'ebpf',
+      'tproxy' => 'tproxy',
+      _ => 'vpn',
+    };
   }
 
   Map<String, dynamic> toJson() => {
@@ -541,6 +674,12 @@ class AppSettings {
         'language': language,
         'adBlockEnabled': adBlockEnabled,
         'autoSuppressUpstreamFakeIp': autoSuppressUpstreamFakeIp,
+        'broadcastControl': broadcastControl,
+        'bypassLan': bypassLan,
+        'tunnelMode': tunnelMode,
+        'rootDnsHijack': rootDnsHijack,
+        'rootUdpProxy': rootUdpProxy,
+        'rootFallbackToVpn': rootFallbackToVpn,
       };
 
   static AppSettings fromJson(Map<String, dynamic> json) {
@@ -637,6 +776,12 @@ class AppSettings {
       adBlockEnabled: (json['adBlockEnabled'] as bool?) ?? false,
       autoSuppressUpstreamFakeIp:
           (json['autoSuppressUpstreamFakeIp'] as bool?) ?? true,
+      broadcastControl: (json['broadcastControl'] as bool?) ?? false,
+      bypassLan: (json['bypassLan'] as bool?) ?? true,
+      tunnelMode: _normalizeTunnelMode(json['tunnelMode'] as String?),
+      rootDnsHijack: (json['rootDnsHijack'] as bool?) ?? true,
+      rootUdpProxy: (json['rootUdpProxy'] as bool?) ?? true,
+      rootFallbackToVpn: (json['rootFallbackToVpn'] as bool?) ?? true,
     );
   }
 }

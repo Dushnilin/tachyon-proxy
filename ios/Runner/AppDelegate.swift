@@ -1802,7 +1802,7 @@ private func performIosSubscriptionFetch(
         return
     }
     let appVer = tachyonInstalledAppVersion()
-    let uaVer = appVer.isEmpty ? "0.2.7" : appVer
+    let uaVer = appVer.isEmpty ? "0.2.8" : appVer
     let userAgents: [String] = {
         var list: [String] = []
         let c = customUa.trimmingCharacters(in: .whitespacesAndNewlines)

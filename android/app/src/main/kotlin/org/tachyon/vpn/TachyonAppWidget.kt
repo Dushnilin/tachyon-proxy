@@ -32,6 +32,7 @@ class TachyonAppWidget : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
+        CrashReporter.install(context.applicationContext ?: context)
         if (intent.action == ACTION_WIDGET_TOGGLE) {
             val active = TunnelStateHolder.state == TunnelStateHolder.State.Running ||
                 TunnelStateHolder.state == TunnelStateHolder.State.Starting
@@ -39,34 +40,12 @@ class TachyonAppWidget : AppWidgetProvider() {
                 val stop = Intent(context, TachyonVpnService::class.java).apply {
                     action = TachyonVpnService.ACTION_STOP
                 }
-                context.startService(stop)
-            } else {
-                if (android.net.VpnService.prepare(context) == null &&
-                    TunnelStateHolder.hasCommandListeners()
-                ) {
-                    TunnelStateHolder.dispatchCommand("connect")
-                    updateAll(context)
-                    return
+                runCatching { context.startService(stop) }.onFailure {
+                    android.util.Log.w("TachyonWidget", "startService(STOP) не удался", it)
                 }
-                val sessionFile = File(context.filesDir, "last-session.json")
-                if (sessionFile.exists()) {
-                    try {
-                        TachyonCore.ensureInitialized(context.applicationContext ?: context)
-                        val obj = JSONObject(sessionFile.readText())
-                        val start = Intent(context, TachyonVpnService::class.java).apply {
-                            action = TachyonVpnService.ACTION_START
-                            putExtra(TachyonVpnService.EXTRA_CONFIG, obj.optString("config", ""))
-                            putExtra(TachyonVpnService.EXTRA_SERVER_NAME, obj.optString("serverName", ""))
-                            putExtra(TachyonVpnService.EXTRA_MTU, obj.optInt("mtu", 1400))
-                            putExtra(TachyonVpnService.EXTRA_PROXY_ONLY, obj.optBoolean("proxyOnly", false))
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(start)
-                        } else {
-                            context.startService(start)
-                        }
-                    } catch (_: Throwable) {}
-                } else {
+            } else {
+                val res = TunnelLaunchHelper.startTunnelIfReady(context, forceStart = true)
+                if (res == "no_session" || res == "need_vpn_permission") {
                     val open = Intent(context, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }

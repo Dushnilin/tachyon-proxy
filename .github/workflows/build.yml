@@ -128,6 +128,12 @@ jobs:
       - name: Run unit tests
         run: flutter test
 
+      - name: Ensure Android NDK 27 for native root dataplane
+        run: |
+          if [ ! -d "$ANDROID_HOME/ndk/27.0.12077973" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973"
+          fi
+
       - name: Build per-ABI release APKs
         run: flutter build apk --release --split-per-abi
 

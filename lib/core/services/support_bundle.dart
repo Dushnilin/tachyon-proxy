@@ -17,6 +17,7 @@ class SupportBundleBuilder {
     Map<String, dynamic>? leakAudit,
     Map<String, dynamic>? memoryStats,
     List<dynamic>? flightEntries,
+    Map<String, dynamic>? crashReport,
   }) {
     final redactedSettings = PrivacyMask.redactJsonValue(settingsJson);
     final tail = logs.length > 300 ? logs.sublist(logs.length - 300) : logs;
@@ -35,6 +36,7 @@ class SupportBundleBuilder {
       if (leakAudit != null) 'leak_audit': PrivacyMask.redactJsonValue(leakAudit),
       if (memoryStats != null) 'memory': memoryStats,
       if (flightEntries != null) 'flight': PrivacyMask.redactJsonValue(flightEntries),
+      if (crashReport != null) 'crash_report': PrivacyMask.redactJsonValue(crashReport),
       'logs_tail': redactedLogs,
     };
 

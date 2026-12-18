@@ -13,6 +13,7 @@ import java.io.File
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
+        CrashReporter.install(context.applicationContext ?: context)
         val action = intent?.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
             action != "android.intent.action.QUICKBOOT_POWERON"
@@ -29,17 +30,17 @@ class BootReceiver : BroadcastReceiver() {
         }.getOrDefault(false)
 
         if (!autoStart) return
-        if (VpnService.prepare(context) != null) return
+        if (TunnelLaunchHelper.readLastSessionRequiresVpn(context) &&
+            VpnService.prepare(context) != null
+        ) {
+            return
+        }
 
         TachyonCore.ensureInitialized(context.applicationContext ?: context)
 
         val startIntent = Intent(context, TachyonVpnService::class.java).setAction(
             TachyonVpnService.ACTION_START,
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(startIntent)
-        } else {
-            context.startService(startIntent)
-        }
+        TunnelLaunchHelper.startServiceIntent(context, startIntent)
     }
 }

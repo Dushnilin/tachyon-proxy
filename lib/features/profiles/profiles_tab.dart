@@ -87,6 +87,21 @@ class _ProfilesTabState extends State<ProfilesTab> {
               color: controller.sortByPing ? tokens.accent : null,
             ),
           ),
+          if (subs.isNotEmpty)
+            if (controller.updatingSubscriptions)
+              IconButton(
+                tooltip: 'Отменить обновление подписок',
+                onPressed: controller.subscriptionsUpdateCancelRequested
+                    ? null
+                    : controller.cancelSubscriptionsUpdate,
+                icon: const Icon(Icons.close_rounded),
+              )
+            else
+              IconButton(
+                tooltip: 'Обновить все подписки',
+                onPressed: () => controller.refreshAllSubscriptions(),
+                icon: const Icon(Icons.sync_rounded),
+              ),
           IconButton(
             tooltip: 'Импорт подписки или серверов',
             onPressed: () => _showImportDialog(context, controller),

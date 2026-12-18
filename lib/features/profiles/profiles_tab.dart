@@ -11,6 +11,7 @@ import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
 import '../../core/services/core_bridge.dart';
+import '../../core/services/device_enrollment_service.dart';
 import '../../core/services/link_parser.dart';
 import '../../core/services/privacy_mask.dart';
 import 'tv_receive_dialog.dart';
@@ -120,6 +121,10 @@ class _ProfilesTabState extends State<ProfilesTab> {
                 case 'tv_receive':
                   if (context.mounted) {
                     await showTvReceiveDialog(context, controller);
+                  }
+                case 'telegram_device':
+                  if (context.mounted) {
+                    await _showTelegramDeviceSheet(context, controller);
                   }
                 case 'transfer_ticket':
                   if (context.mounted) {
@@ -236,6 +241,15 @@ class _ProfilesTabState extends State<ProfilesTab> {
                   ),
                 ),
                 PopupMenuItem(
+                  value: 'telegram_device',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.send_rounded, size: 20),
+                    title: Text(AppLocale.tr('Подключиться через Telegram', 'Connect via Telegram')),
+                  ),
+                ),
+                PopupMenuItem(
                   value: 'transfer_ticket',
                   child: ListTile(
                     dense: true,
@@ -317,6 +331,11 @@ class _ProfilesTabState extends State<ProfilesTab> {
                     onPressed: () => showTvReceiveDialog(context, controller),
                     icon: const Icon(Icons.tv_rounded, size: 18),
                     label: const Text('Принять на ТВ (Wi-Fi)'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _showTelegramDeviceSheet(context, controller),
+                    icon: const Icon(Icons.send_rounded, size: 18),
+                    label: Text(AppLocale.tr('Подключиться через Telegram', 'Connect via Telegram')),
                   ),
                   OutlinedButton.icon(
                     onPressed: () => _handleQrScan(context, controller, fromGallery: false),
@@ -810,6 +829,409 @@ class _ProfilesTabState extends State<ProfilesTab> {
     );
   }
 
+  Future<void> _showTelegramDeviceSheet(
+    BuildContext context,
+    AppController controller,
+  ) async {
+    final inputCtrl = TextEditingController();
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final clipText = clip?.text?.trim() ?? '';
+    if (DeviceEnrollmentService.isDeviceEnrollmentUri(clipText) ||
+        clipText.startsWith('https://') ||
+        clipText.startsWith('http://')) {
+      inputCtrl.text = clipText;
+    }
+    if (!context.mounted) {
+      inputCtrl.dispose();
+      return;
+    }
+
+    Timer? pollTimer;
+    var pollInFlight = false;
+
+    void startAutoPoll(void Function(void Function()) setLocalState) {
+      pollTimer?.cancel();
+      pollTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+        final pending = controller.pendingEnrollment;
+        if (pending == null || pending.mode != 'online' || pollInFlight) {
+          if (pending == null) pollTimer?.cancel();
+          return;
+        }
+        pollInFlight = true;
+        try {
+          final outcome = await controller.pollTelegramDeviceEnrollment();
+          if (outcome?.status == 'completed') {
+            pollTimer?.cancel();
+          }
+          setLocalState(() {});
+        } finally {
+          pollInFlight = false;
+        }
+      });
+    }
+
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (sheetCtx) {
+          return StatefulBuilder(
+            builder: (ctx, setLocalState) {
+              if (controller.pendingEnrollment?.mode == 'online' &&
+                  (pollTimer == null || !pollTimer!.isActive)) {
+                startAutoPoll(setLocalState);
+              }
+
+              return AnimatedBuilder(
+                animation: controller,
+                builder: (ctx, _) {
+                  final tokens = ctx.tokens;
+                  final session = controller.enrolledSession;
+                  final pending = controller.pendingEnrollment;
+                  final busy = controller.deviceEnrollBusy;
+                  final notice = controller.deviceEnrollNotice;
+                  final err = controller.deviceEnrollError;
+                  final offReqUri = controller.lastOfflineReqUri;
+                  final offReqJson = controller.lastOfflineReqJson;
+                  final offAckUri = controller.lastOfflineAckUri;
+                  final offAckJson = controller.lastOfflineAckJson;
+
+                  return SafeArea(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        Space.lg,
+                        0,
+                        Space.lg,
+                        MediaQuery.of(ctx).viewInsets.bottom + Space.lg,
+                      ),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              AppLocale.tr(
+                                'Подключиться через Telegram',
+                                'Connect via Telegram',
+                              ),
+                              style: Theme.of(ctx).textTheme.titleLarge,
+                            ),
+                            const SizedBox(height: Space.xs),
+                            Text(
+                              AppLocale.tr(
+                                'Привязка устройства с локальными ключами P-256 и X25519 без постоянных ссылок подписки.',
+                                'Key-bound device pairing using local P-256 and X25519 keys without static subscription URLs.',
+                              ),
+                              style: Theme.of(ctx).textTheme.bodySmall?.copyWith(color: tokens.muted),
+                            ),
+                            const SizedBox(height: Space.md),
+                            if (notice.isNotEmpty) ...[
+                              Container(
+                                padding: const EdgeInsets.all(Space.sm),
+                                decoration: BoxDecoration(
+                                  color: tokens.accent.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(notice, style: TextStyle(color: tokens.accent)),
+                              ),
+                              const SizedBox(height: Space.sm),
+                            ],
+                            if (err.isNotEmpty) ...[
+                              Container(
+                                padding: const EdgeInsets.all(Space.sm),
+                                decoration: BoxDecoration(
+                                  color: tokens.danger.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(err, style: TextStyle(color: tokens.danger)),
+                              ),
+                              const SizedBox(height: Space.sm),
+                            ],
+                            if (session != null) ...[
+                              Container(
+                                padding: const EdgeInsets.all(Space.md),
+                                decoration: BoxDecoration(
+                                  border: Border.all(color: tokens.line),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      session.subRemark.isNotEmpty
+                                          ? '${session.subRemark} (v${session.installedVersion})'
+                                          : 'Устройство привязано (v${session.installedVersion})',
+                                      style: Theme.of(ctx).textTheme.titleMedium,
+                                    ),
+                                    const SizedBox(height: Space.xs),
+                                    Text(
+                                      'ID: ${session.deviceId}\n'
+                                      'Режим доставки: ${session.deliveryMode}\n'
+                                      'Отпечаток панели: ${session.panelFp}',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontFamily: 'monospace',
+                                        color: tokens.muted,
+                                      ),
+                                    ),
+                                    const SizedBox(height: Space.md),
+                                    Wrap(
+                                      spacing: Space.sm,
+                                      runSpacing: Space.sm,
+                                      children: [
+                                        if (session.canUseHttps)
+                                          FilledButton.icon(
+                                            onPressed: busy
+                                                ? null
+                                                : () => controller.syncEnrolledDeviceProfile(),
+                                            icon: const Icon(Icons.sync_rounded, size: 16),
+                                            label: const Text('Синхронизировать'),
+                                          ),
+                                        OutlinedButton.icon(
+                                          onPressed: busy
+                                              ? null
+                                              : () async {
+                                                  final picked =
+                                                      await CoreBridge.instance.pickConfigFile();
+                                                  if (picked == null) return;
+                                                  final content = picked['content'] ?? '';
+                                                  if (content.trim().isEmpty) return;
+                                                  await controller
+                                                      .importEncryptedDeviceBundle(content);
+                                                },
+                                          icon: const Icon(Icons.lock_open_rounded, size: 16),
+                                          label: const Text('Импорт .tachyon-bundle'),
+                                        ),
+                                        OutlinedButton.icon(
+                                          onPressed: busy
+                                              ? null
+                                              : () => controller.generateOfflineVersionAck(),
+                                          icon: const Icon(Icons.receipt_long_rounded, size: 16),
+                                          label: const Text('Квитанция .tachyon-ack'),
+                                        ),
+                                        TextButton.icon(
+                                          onPressed: busy
+                                              ? null
+                                              : () => controller.unlinkEnrolledDevice(),
+                                          icon: Icon(
+                                            Icons.link_off_rounded,
+                                            size: 16,
+                                            color: tokens.danger,
+                                          ),
+                                          label: Text(
+                                            'Отвязать',
+                                            style: TextStyle(color: tokens.danger),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (offAckUri.isNotEmpty) ...[
+                                const SizedBox(height: Space.sm),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: () {
+                                          Clipboard.setData(ClipboardData(text: offAckUri));
+                                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                                            const SnackBar(
+                                              content: Text('Ссылка tachyon://ack/... скопирована'),
+                                            ),
+                                          );
+                                        },
+                                        icon: const Icon(Icons.copy, size: 16),
+                                        label: const Text('Копировать tachyon://ack'),
+                                      ),
+                                    ),
+                                    const SizedBox(width: Space.sm),
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: () => CoreBridge.instance.shareText(
+                                          offAckJson,
+                                          subject: 'device.tachyon-ack',
+                                        ),
+                                        icon: const Icon(Icons.share, size: 16),
+                                        label: const Text('Отправить .tachyon-ack'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ] else ...[
+                              TextField(
+                                controller: inputCtrl,
+                                minLines: 1,
+                                maxLines: 3,
+                                style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                                decoration: InputDecoration(
+                                  labelText: 'Ссылка tachyon://invite/... или URL панели',
+                                  hintText: 'tachyon://invite/... или https://panel.example.com',
+                                  border: const OutlineInputBorder(),
+                                  suffixIcon: IconButton(
+                                    tooltip: 'Вставить',
+                                    icon: const Icon(Icons.content_paste_rounded),
+                                    onPressed: () async {
+                                      final d = await Clipboard.getData(Clipboard.kTextPlain);
+                                      if (d?.text != null) {
+                                        inputCtrl.text = d!.text!.trim();
+                                      }
+                                    },
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: Space.sm),
+                              Wrap(
+                                spacing: Space.sm,
+                                runSpacing: Space.sm,
+                                children: [
+                                  FilledButton.icon(
+                                    onPressed: busy
+                                        ? null
+                                        : () async {
+                                            await controller.startTelegramDeviceEnrollment(
+                                              inviteUriOrUrl: inputCtrl.text.trim(),
+                                            );
+                                            if (controller.pendingEnrollment?.mode == 'online') {
+                                              startAutoPoll(setLocalState);
+                                            }
+                                          },
+                                    icon: const Icon(Icons.link_rounded, size: 16),
+                                    label: const Text('Подключиться онлайн'),
+                                  ),
+                                  OutlinedButton.icon(
+                                    onPressed: busy
+                                        ? null
+                                        : () => controller.generateOfflineEnrollRequest(
+                                              inviteUriOrUrl: inputCtrl.text.trim(),
+                                            ),
+                                    icon: const Icon(Icons.file_upload_outlined, size: 16),
+                                    label: const Text('Офлайн-запрос (.tachyon-req)'),
+                                  ),
+                                  OutlinedButton.icon(
+                                    onPressed: busy
+                                        ? null
+                                        : () async {
+                                            final picked =
+                                                await CoreBridge.instance.pickConfigFile();
+                                            if (picked == null) return;
+                                            final content = picked['content'] ?? '';
+                                            if (content.trim().isEmpty) return;
+                                            await controller.importEncryptedDeviceBundle(content);
+                                          },
+                                    icon: const Icon(Icons.lock_open_rounded, size: 16),
+                                    label: const Text('Импорт .tachyon-bundle'),
+                                  ),
+                                ],
+                              ),
+                              if (pending != null) ...[
+                                const SizedBox(height: Space.md),
+                                Container(
+                                  padding: const EdgeInsets.all(Space.md),
+                                  decoration: BoxDecoration(
+                                    border: Border.all(color: tokens.line),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      Text(
+                                        'Код подтверждения: ${pending.formattedCode}',
+                                        textAlign: TextAlign.center,
+                                        style: Theme.of(ctx).textTheme.headlineSmall?.copyWith(
+                                              fontFamily: 'monospace',
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                      ),
+                                      const SizedBox(height: Space.xs),
+                                      Text(
+                                        'Запрос: ${pending.requestId}',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(fontSize: 12, color: tokens.muted),
+                                      ),
+                                      const SizedBox(height: Space.sm),
+                                      if (pending.mode == 'online')
+                                        Wrap(
+                                          spacing: Space.sm,
+                                          runSpacing: Space.sm,
+                                          alignment: WrapAlignment.center,
+                                          children: [
+                                            if (pending.tgDeepLink.isNotEmpty)
+                                              FilledButton.icon(
+                                                onPressed: () => CoreBridge.instance
+                                                    .openUrl(pending.tgDeepLink),
+                                                icon: const Icon(Icons.open_in_new, size: 16),
+                                                label: const Text('Открыть Telegram-бота'),
+                                              ),
+                                            OutlinedButton.icon(
+                                              onPressed: busy
+                                                  ? null
+                                                  : () => controller
+                                                      .pollTelegramDeviceEnrollment(),
+                                              icon: const Icon(Icons.refresh_rounded, size: 16),
+                                              label: const Text('Проверить подтверждение'),
+                                            ),
+                                          ],
+                                        )
+                                      else if (offReqUri.isNotEmpty)
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: OutlinedButton.icon(
+                                                onPressed: () {
+                                                  Clipboard.setData(
+                                                    ClipboardData(text: offReqUri),
+                                                  );
+                                                  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                                                    const SnackBar(
+                                                      content: Text(
+                                                        'URI tachyon://enroll-req/... скопирован',
+                                                      ),
+                                                    ),
+                                                  );
+                                                },
+                                                icon: const Icon(Icons.copy, size: 16),
+                                                label: const Text('Копировать URI'),
+                                              ),
+                                            ),
+                                            const SizedBox(width: Space.sm),
+                                            Expanded(
+                                              child: OutlinedButton.icon(
+                                                onPressed: () => CoreBridge.instance.shareText(
+                                                  offReqJson,
+                                                  subject: 'device.tachyon-req',
+                                                ),
+                                                icon: const Icon(Icons.share, size: 16),
+                                                label: const Text('Отправить .tachyon-req'),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      pollTimer?.cancel();
+      inputCtrl.dispose();
+    }
+  }
+
   Future<void> _showTransferTicketDialog(
     BuildContext context,
     AppController controller,
@@ -942,6 +1364,8 @@ class _ProfilesTabState extends State<ProfilesTab> {
     final clipLower = clipText.toLowerCase();
     if (clipText.isNotEmpty &&
         (clipLower.startsWith('http') ||
+            clipLower.startsWith('tachyon://invite/') ||
+            clipLower.startsWith('tachyon://enroll/') ||
             clipLower.startsWith('happ://') ||
             clipLower.startsWith('v2raytun://') ||
             clipLower.startsWith('incy://') ||
@@ -1079,6 +1503,7 @@ class _ProfilesTabState extends State<ProfilesTab> {
                             fileName: fileName,
                           );
                           if (!rootContext.mounted) return;
+                          final notice = controller.consumeImportNotice();
                           final dupId = controller.lastDuplicateSubscriptionId;
                           if (added == -1 && dupId != null) {
                             ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
@@ -1101,11 +1526,11 @@ class _ProfilesTabState extends State<ProfilesTab> {
                             );
                           } else {
                             final msg = switch (added) {
-                              -1 => 'Подписка из файла добавлена — серверы загружены',
+                              -1 => 'Подписка из файла добавлена, серверы загружены',
                               0 => controller.lastError.isNotEmpty
                                   ? controller.lastError
-                                  : 'Не удалось распознать формат файла',
-                              _ => 'Импортировано из файла «$fileName»: $added',
+                                  : (notice ?? 'Не удалось распознать формат файла'),
+                              _ => notice ?? 'Импортировано из файла "$fileName": $added',
                             };
                             ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
                               SnackBar(content: Text(msg)),
@@ -1181,6 +1606,7 @@ class _ProfilesTabState extends State<ProfilesTab> {
 
                     final added = await controller.importProfiles(value);
                     if (!rootContext.mounted) return;
+                    final notice = controller.consumeImportNotice();
 
                     final dupId = controller.lastDuplicateSubscriptionId;
                     if (added == -1 && dupId != null) {
@@ -1204,13 +1630,14 @@ class _ProfilesTabState extends State<ProfilesTab> {
                       );
                     } else {
                       final msg = switch (added) {
-                        -1 => 'Подписка добавлена — профили загружены',
+                        -1 => 'Подписка добавлена, профили загружены',
                         0 => controller.lastError.isNotEmpty
                             ? controller.lastError
-                            : 'Ничего не распознано',
-                        _ => isFptn
-                            ? 'Группа FPTN обновлена: $added серверов'
-                            : 'Добавлено профилей: $added',
+                            : (notice ?? 'Ничего не распознано'),
+                        _ => notice ??
+                            (isFptn
+                                ? 'Группа FPTN обновлена: $added серверов'
+                                : 'Добавлено профилей: $added'),
                       };
                       ScaffoldMessenger.maybeOf(rootContext)?.showSnackBar(
                         SnackBar(content: Text(msg)),

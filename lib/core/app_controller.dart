@@ -13,6 +13,8 @@ import 'models/app_rules.dart';
 import 'models/runtime_config.dart';
 import 'models/tunnel_state.dart';
 import 'services/core_bridge.dart';
+import 'services/device_enroll_crypto.dart';
+import 'services/device_enrollment_service.dart';
 import 'services/dns_benchmark.dart';
 import 'services/link_parser.dart';
 import 'services/lists_repository.dart';
@@ -35,7 +37,14 @@ class AppController extends ChangeNotifier {
     this.failoverGracePeriod = const Duration(seconds: 35),
     DateTime Function()? nowProvider,
     this.urlPingProbeOverride,
-  }) : _now = nowProvider ?? DateTime.now;
+    DeviceHttpExecutor? deviceHttpExecutor,
+    DeviceEnrollmentService? deviceEnrollmentService,
+  })  : _now = nowProvider ?? DateTime.now,
+        _deviceEnrollment = deviceEnrollmentService ??
+            DeviceEnrollmentService(
+              bridge: bridge,
+              httpExecutor: deviceHttpExecutor,
+            );
 
   final SettingsStore store;
   final CoreBridge bridge;
@@ -44,6 +53,7 @@ class AppController extends ChangeNotifier {
   final Duration listRestartGracePeriod;
   final Duration failoverGracePeriod;
   final DateTime Function() _now;
+  final DeviceEnrollmentService _deviceEnrollment;
   @visibleForTesting
   final Future<int> Function()? urlPingProbeOverride;
 
@@ -257,6 +267,42 @@ class AppController extends ChangeNotifier {
   bool get loadingSubscription => _loadingSubscription;
   List<DnsResult> get dnsResults => _dnsResults;
   bool get dnsBenchmarkRunning => _dnsBenchmarkRunning;
+  bool _deviceEnrollBusy = false;
+  String _deviceEnrollNotice = '';
+  String _deviceEnrollError = '';
+  String _lastOfflineReqUri = '';
+  String _lastOfflineReqJson = '';
+  String _lastOfflineAckUri = '';
+  String _lastOfflineAckJson = '';
+
+  DeviceEnrollmentService get deviceEnrollment => _deviceEnrollment;
+  EnrolledDeviceSession? get enrolledSession => _deviceEnrollment.session;
+  PendingEnrollmentState? get pendingEnrollment => _deviceEnrollment.pending;
+  bool get deviceEnrollBusy => _deviceEnrollBusy;
+  String get deviceEnrollNotice => _deviceEnrollNotice;
+  String get deviceEnrollError => _deviceEnrollError;
+  String get lastOfflineReqUri => _lastOfflineReqUri;
+  String get lastOfflineReqJson => _lastOfflineReqJson;
+  String get lastOfflineAckUri => _lastOfflineAckUri;
+  String get lastOfflineAckJson => _lastOfflineAckJson;
+
+  static String deviceSubEntryId(String deviceId) => 'dev_$deviceId';
+
+  String get _devicePlatformName => Platform.isIOS ? 'ios' : 'android';
+
+  String get _deviceHostLabel {
+    try {
+      final host = Platform.localHostname.trim();
+      if (host.isNotEmpty) return host;
+    } catch (_) {}
+    return Platform.isIOS ? 'iPhone' : 'Android Device';
+  }
+
+  String _effectiveDeviceAppVersion() {
+    final installed = _installedAppVersion.trim();
+    return installed.isNotEmpty ? installed : appVersion;
+  }
+
   String get lastError => _lastError;
   String? consumeImportNotice() {
     if (_lastImportNotice.isEmpty) return null;
@@ -420,6 +466,9 @@ class AppController extends ChangeNotifier {
     try {
       filesDirPath = await bridge.filesDir();
     } catch (_) {}
+    try {
+      await _deviceEnrollment.load();
+    } catch (_) {}
     if (native.status == VpnStatus.connected) {
       final cfg = buildConfig();
       if (cfg != null) {
@@ -510,6 +559,9 @@ class AppController extends ChangeNotifier {
 
     // Фоновое обновление: подписки без серверов, список устарел или резолверы ещё не проверены.
     unawaited(_refreshStale());
+    if (_deviceEnrollment.session != null && _deviceEnrollment.session!.canUseHttps) {
+      unawaited(syncEnrolledDeviceProfile(silent: true));
+    }
     unawaited(refreshWifiInfo());
     unawaited(syncUidPackagesToCore());
     unawaited(_checkNetworkDesyncProfile(forceCheck: true));
@@ -518,6 +570,22 @@ class AppController extends ChangeNotifier {
   Future<void> _handleIncomingDeepLink(String raw) async {
     final clean = raw.trim();
     if (clean.isEmpty) return;
+    if (DeviceEnrollmentService.isDeviceEnrollmentUri(clean)) {
+      await startTelegramDeviceEnrollment(inviteUriOrUrl: clean);
+      if (_deviceEnrollNotice.isNotEmpty) {
+        _lastImportNotice = _deviceEnrollNotice;
+      } else if (_deviceEnrollError.isNotEmpty) {
+        _lastImportNotice = _deviceEnrollError;
+      }
+      notifyListeners();
+      return;
+    }
+    if (DeviceEnrollmentService.isEncryptedBundlePayload(clean)) {
+      final ok = await importEncryptedDeviceBundle(clean);
+      _lastImportNotice = ok ? _deviceEnrollNotice : _deviceEnrollError;
+      notifyListeners();
+      return;
+    }
     final added = await importProfiles(clean);
     if (added == -1) {
       _lastImportNotice = 'Подписка https:// успешно добавлена и загружена';
@@ -644,7 +712,10 @@ class AppController extends ChangeNotifier {
   Future<void> _refreshStale() async {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     for (final sub in _settings.visibleSubscriptions) {
-      if (sub.enabled && !AppSettings.isFreeSubId(sub.id) && !sub.isCombinedGroup) {
+      if (sub.enabled &&
+          !AppSettings.isFreeSubId(sub.id) &&
+          !sub.id.startsWith('dev_') &&
+          !sub.isCombinedGroup) {
         final hasServers = _settings.profiles.any((p) => p.subscriptionId == sub.id);
         final autoEnabled = _settings.autoUpdateSubs || sub.autoUpdateHours > 0;
         final intervalMs = _subAutoUpdateIntervalMs(sub);
@@ -1237,6 +1308,33 @@ class AppController extends ChangeNotifier {
       return count;
     }
 
+    if (DeviceEnrollmentService.isDeviceEnrollmentUri(payload)) {
+      await startTelegramDeviceEnrollment(inviteUriOrUrl: payload);
+      if (_deviceEnrollError.isNotEmpty) {
+        _lastError = _deviceEnrollError;
+      } else if (_deviceEnrollNotice.isNotEmpty) {
+        _lastImportNotice = _deviceEnrollNotice;
+      }
+      notifyListeners();
+      return 0;
+    }
+
+    if (DeviceEnrollmentService.isEncryptedBundlePayload(payload)) {
+      final ok = await importEncryptedDeviceBundle(payload);
+      if (!ok) {
+        _lastError = _deviceEnrollError;
+        notifyListeners();
+        return 0;
+      }
+      final subId = _deviceEnrollment.session != null
+          ? deviceSubEntryId(_deviceEnrollment.session!.deviceId)
+          : '';
+      if (subId.isNotEmpty) {
+        return _settings.profiles.where((p) => p.subscriptionId == subId).length;
+      }
+      return 1;
+    }
+
     // Распаковка клиентских deep-link обёрток (v2raytun://, happ://, v2rayng://, clash://, sing-box://, hiddify://, sub://, tachyon://)
     final unwrappedUrl = _unwrapSubscriptionDeepLink(payload);
     if (unwrappedUrl != null && unwrappedUrl.isNotEmpty) {
@@ -1635,7 +1733,10 @@ class AppController extends ChangeNotifier {
   String? _unwrapSubscriptionDeepLink(String raw) {
     final trimmed = raw.trim();
     final lower = trimmed.toLowerCase();
-    if (lower.startsWith('tachyon://ticket')) {
+    if (lower.startsWith('tachyon://ticket') ||
+        lower.startsWith('tachyon://invite') ||
+        lower.startsWith('tachyon://enroll') ||
+        lower.startsWith('tachyon://ack')) {
       return null;
     }
     if (lower.startsWith('sub://')) {
@@ -1963,6 +2064,12 @@ class AppController extends ChangeNotifier {
 
   /// Загружает содержимое подписки по сети, парсит серверы и кладёт в профили.
   Future<int> fetchSubscription(String subId) async {
+    final enrolled = _deviceEnrollment.session;
+    if (enrolled != null && subId == deviceSubEntryId(enrolled.deviceId)) {
+      final ok = await syncEnrolledDeviceProfile();
+      if (!ok) return 0;
+      return _settings.profiles.where((p) => p.subscriptionId == subId).length;
+    }
     final sub = _settings.subscriptions.where((s) => s.id == subId).firstOrNull;
     if (sub == null || sub.url.isEmpty) return 0;
     if (sub.isCombinedGroup) {
@@ -7286,6 +7393,650 @@ class AppController extends ChangeNotifier {
     }
     notifyListeners();
     return added;
+  }
+
+  /// Начинает привязку устройства по протоколу #17 (`tachyon://invite/...`, `tachyon://enroll/...` или URL панели).
+  Future<PendingEnrollmentState?> startTelegramDeviceEnrollment({
+    String? inviteUriOrUrl,
+    String? panelUrl,
+    String? inviteToken,
+  }) async {
+    _deviceEnrollBusy = true;
+    _deviceEnrollError = '';
+    _deviceEnrollNotice = '';
+    notifyListeners();
+
+    try {
+      final rawInput = (inviteUriOrUrl ?? panelUrl ?? '').trim();
+      if (rawInput.isEmpty) {
+        throw const DeviceEnrollmentException(
+          'Вставьте ссылку приглашения tachyon://invite/... или адрес панели',
+        );
+      }
+
+      if (DeviceEnrollmentService.isDeviceEnrollmentUri(rawInput)) {
+        final invite = InvitePayload.decode(rawInput);
+        final nowSecs = _now().millisecondsSinceEpoch ~/ 1000;
+        if (invite.expiresAt > 0 && nowSecs >= invite.expiresAt) {
+          throw const DeviceEnrollmentException('Срок действия приглашения истёк');
+        }
+        if (invite.deliveryMode == deliveryModeTgOnly || invite.panelUrl.isEmpty) {
+          final off = await _deviceEnrollment.createOfflineEnrollRequest(
+            deviceName: _deviceHostLabel,
+            platform: _devicePlatformName,
+            appName: 'Tachyon Proxy',
+            appVersion: _effectiveDeviceAppVersion(),
+            panelUrl: invite.panelUrl,
+            botUsername: invite.botUsername,
+            pinnedPanelPubKey: invite.panelPubKey,
+            pinnedPanelFp: invite.panelFp,
+            deliveryMode: invite.deliveryMode,
+          );
+          _lastOfflineReqUri = off.uri;
+          _lastOfflineReqJson = off.requestJson;
+          _deviceEnrollNotice =
+              'Создан офлайн-запрос (код ${formatUserCode(off.userCode)}). Отправьте его боту в Telegram.';
+          return off.pending;
+        }
+
+        try {
+          final pending = await _deviceEnrollment.startOnlineEnrollment(
+            panelUrl: invite.panelUrl,
+            inviteToken: invite.token,
+            pinnedPanelPubKey: invite.panelPubKey,
+            pinnedPanelFp: invite.panelFp,
+            botUsername: invite.botUsername,
+            deliveryMode: invite.deliveryMode,
+            deviceName: _deviceHostLabel,
+            platform: _devicePlatformName,
+            appName: 'Tachyon Proxy',
+            appVersion: _effectiveDeviceAppVersion(),
+          );
+          _deviceEnrollNotice =
+              'Подтвердите привязку в Telegram-боте. Код: ${pending.formattedCode}';
+          return pending;
+        } on DeviceEnrollmentException catch (e) {
+          if (e.statusCode == 400 || e.statusCode == 403 || e.statusCode == 429) {
+            rethrow;
+          }
+          if (invite.deliveryMode == deliveryModeHttpsTgFallback) {
+            final off = await _deviceEnrollment.createOfflineEnrollRequest(
+              deviceName: _deviceHostLabel,
+              platform: _devicePlatformName,
+              appName: 'Tachyon Proxy',
+              appVersion: _effectiveDeviceAppVersion(),
+              panelUrl: invite.panelUrl,
+              botUsername: invite.botUsername,
+              pinnedPanelPubKey: invite.panelPubKey,
+              pinnedPanelFp: invite.panelFp,
+              deliveryMode: invite.deliveryMode,
+            );
+            _lastOfflineReqUri = off.uri;
+            _lastOfflineReqJson = off.requestJson;
+            _deviceEnrollNotice =
+                'Панель недоступна по HTTPS. Создан офлайн-запрос (код ${formatUserCode(off.userCode)}).';
+            return off.pending;
+          }
+          rethrow;
+        } catch (e) {
+          if (invite.deliveryMode == deliveryModeHttpsTgFallback) {
+            final off = await _deviceEnrollment.createOfflineEnrollRequest(
+              deviceName: _deviceHostLabel,
+              platform: _devicePlatformName,
+              appName: 'Tachyon Proxy',
+              appVersion: _effectiveDeviceAppVersion(),
+              panelUrl: invite.panelUrl,
+              botUsername: invite.botUsername,
+              pinnedPanelPubKey: invite.panelPubKey,
+              pinnedPanelFp: invite.panelFp,
+              deliveryMode: invite.deliveryMode,
+            );
+            _lastOfflineReqUri = off.uri;
+            _lastOfflineReqJson = off.requestJson;
+            _deviceEnrollNotice =
+                'Панель недоступна по HTTPS. Создан офлайн-запрос (код ${formatUserCode(off.userCode)}).';
+            return off.pending;
+          }
+          throw DeviceEnrollmentException('Сбой подключения к панели: $e');
+        }
+      }
+
+      final info = await _deviceEnrollment.fetchPanelInfo(rawInput);
+      final pending = await _deviceEnrollment.startOnlineEnrollment(
+        panelUrl: info.panelPublicUrl.isNotEmpty ? info.panelPublicUrl : rawInput,
+        inviteToken: (inviteToken ?? '').trim(),
+        pinnedPanelPubKey: info.panelPubKey,
+        pinnedPanelFp: info.panelFp,
+        botUsername: info.botUsername,
+        deliveryMode: deliveryModeHttpsTgFallback,
+        deviceName: _deviceHostLabel,
+        platform: _devicePlatformName,
+        appName: 'Tachyon Proxy',
+        appVersion: _effectiveDeviceAppVersion(),
+      );
+      _deviceEnrollNotice =
+          'Подтвердите привязку в Telegram-боте. Код: ${pending.formattedCode}';
+      return pending;
+    } catch (e) {
+      _deviceEnrollError = e.toString();
+      return null;
+    } finally {
+      _deviceEnrollBusy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Проверяет статус подтверждения онлайн-привязки устройства и при успехе загружает профиль.
+  Future<EnrollPollOutcome?> pollTelegramDeviceEnrollment() async {
+    _deviceEnrollError = '';
+    try {
+      final outcome = await _deviceEnrollment.pollOnlineEnrollment();
+      if (outcome.status == 'completed' && outcome.session != null) {
+        _deviceEnrollNotice = 'Устройство привязано (${outcome.session!.deviceId}). Загружаем профиль...';
+        notifyListeners();
+        await syncEnrolledDeviceProfile();
+      } else {
+        notifyListeners();
+      }
+      return outcome;
+    } catch (e) {
+      _deviceEnrollError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  /// Синхронизирует профиль привязанного устройства по HTTPS + DPoP и отправляет ack.
+  Future<bool> syncEnrolledDeviceProfile({bool silent = false}) async {
+    final session = _deviceEnrollment.session;
+    if (session == null) {
+      if (!silent) {
+        _deviceEnrollError = 'Устройство не привязано';
+        notifyListeners();
+      }
+      return false;
+    }
+    if (!session.canUseHttps) {
+      if (!silent) {
+        _deviceEnrollError =
+            'Для этого устройства включён офлайн-режим доставки через Telegram (.tachyon-bundle)';
+        notifyListeners();
+      }
+      return false;
+    }
+
+    if (!silent) {
+      _deviceEnrollBusy = true;
+      _deviceEnrollError = '';
+      _deviceEnrollNotice = '';
+      notifyListeners();
+    }
+
+    try {
+      var activeSession = session;
+      if (activeSession.pendingHttpsAck && activeSession.installedVersion > 0) {
+        try {
+          await _deviceEnrollment.sendDeviceAck(
+            overrideSession: activeSession,
+            appliedVersion: activeSession.installedVersion,
+            status: 'applied',
+            channel: 'https',
+            vpnConnected: _tunnel.status == VpnStatus.connected,
+          );
+          activeSession = activeSession.copyWith(pendingHttpsAck: false);
+          await _deviceEnrollment.saveSession(activeSession);
+        } catch (_) {}
+      }
+
+      final fetched = await _deviceEnrollment.fetchDeviceProfile(activeSession);
+      if (fetched.upToDate) {
+        final nowSecs = _now().millisecondsSinceEpoch ~/ 1000;
+        await _deviceEnrollment.saveSession(
+          activeSession.copyWith(lastSyncAt: nowSecs, lastSyncChannel: 'https'),
+        );
+        if (!silent) {
+          _deviceEnrollNotice =
+              'Профиль устройства актуален (v${fetched.profileVersion > 0 ? fetched.profileVersion : activeSession.installedVersion})';
+        }
+        return true;
+      }
+
+      final payload = fetched.profilePayload;
+      if (payload == null) {
+        throw const DeviceEnrollmentException('Панель не передала содержимое профиля');
+      }
+
+      await _applyEnrolledProfilePayload(
+        session: activeSession,
+        payload: payload,
+        profileVersion: fetched.profileVersion,
+        subRemark: fetched.subRemark,
+        subExpiresAt: fetched.subExpiresAt,
+      );
+
+      final nowSecs = _now().millisecondsSinceEpoch ~/ 1000;
+      var updatedSession = activeSession.copyWith(
+        deliveryMode: fetched.deliveryMode.isNotEmpty
+            ? fetched.deliveryMode
+            : activeSession.deliveryMode,
+        installedVersion: fetched.profileVersion,
+        lastBundleId: fetched.bundleId.isNotEmpty ? fetched.bundleId : activeSession.lastBundleId,
+        lastSyncAt: nowSecs,
+        lastSyncChannel: 'https',
+        subRemark: fetched.subRemark.isNotEmpty ? fetched.subRemark : activeSession.subRemark,
+        subExpiresAt: fetched.subExpiresAt,
+        credentialsExpiresAt: fetched.credentialsExpiresAt,
+        sharedCredentialProtocols: _extractSharedCredentialProtocols(payload),
+        pendingHttpsAck: false,
+      );
+      try {
+        await _deviceEnrollment.sendDeviceAck(
+          overrideSession: updatedSession,
+          appliedVersion: fetched.profileVersion,
+          status: 'applied',
+          channel: 'https',
+          vpnConnected: _tunnel.status == VpnStatus.connected,
+        );
+      } catch (_) {
+        updatedSession = updatedSession.copyWith(pendingHttpsAck: true);
+      }
+      await _deviceEnrollment.saveSession(updatedSession);
+      _deviceEnrollNotice = 'Профиль устройства обновлён до v${fetched.profileVersion}';
+      return true;
+    } catch (e) {
+      if (!silent) {
+        _deviceEnrollError = e.toString();
+      }
+      return false;
+    } finally {
+      if (!silent) {
+        _deviceEnrollBusy = false;
+      }
+      notifyListeners();
+    }
+  }
+
+  /// Генерирует офлайн-запрос привязки (`tachyon://enroll-req/...` и `.tachyon-req` JSON).
+  Future<OfflineEnrollResult?> generateOfflineEnrollRequest({String? inviteUriOrUrl}) async {
+    _deviceEnrollBusy = true;
+    _deviceEnrollError = '';
+    _deviceEnrollNotice = '';
+    notifyListeners();
+
+    try {
+      var panelUrl = _deviceEnrollment.pending?.panelUrl ?? _deviceEnrollment.session?.panelUrl ?? '';
+      var botUsername =
+          _deviceEnrollment.pending?.botUsername ?? _deviceEnrollment.session?.botUsername ?? '';
+      var panelPubKey =
+          _deviceEnrollment.pending?.panelPubKey ?? _deviceEnrollment.session?.panelPubKey ?? '';
+      var panelFp =
+          _deviceEnrollment.pending?.panelFp ?? _deviceEnrollment.session?.panelFp ?? '';
+      var deliveryMode = deliveryModeTgOnly;
+
+      final raw = inviteUriOrUrl?.trim() ?? '';
+      if (raw.isNotEmpty) {
+        if (DeviceEnrollmentService.isDeviceEnrollmentUri(raw)) {
+          final inv = InvitePayload.decode(raw);
+          panelUrl = inv.panelUrl;
+          botUsername = inv.botUsername;
+          panelPubKey = inv.panelPubKey;
+          panelFp = inv.panelFp;
+          deliveryMode = inv.deliveryMode;
+        } else if (raw.startsWith('http://') || raw.startsWith('https://')) {
+          panelUrl = DeviceEnrollmentService.normalizePanelBaseUrl(raw);
+          try {
+            final info = await _deviceEnrollment.fetchPanelInfo(panelUrl);
+            panelPubKey = info.panelPubKey;
+            panelFp = info.panelFp;
+            if (info.botUsername.isNotEmpty) botUsername = info.botUsername;
+          } catch (_) {}
+        }
+      }
+
+      final res = await _deviceEnrollment.createOfflineEnrollRequest(
+        deviceName: _deviceHostLabel,
+        platform: _devicePlatformName,
+        appName: 'Tachyon Proxy',
+        appVersion: _effectiveDeviceAppVersion(),
+        panelUrl: panelUrl,
+        botUsername: botUsername,
+        pinnedPanelPubKey: panelPubKey,
+        pinnedPanelFp: panelFp,
+        deliveryMode: deliveryMode,
+      );
+      _lastOfflineReqUri = res.uri;
+      _lastOfflineReqJson = res.requestJson;
+      _deviceEnrollNotice =
+          'Офлайн-запрос создан (код ${formatUserCode(res.userCode)}). Отправьте его в Telegram-бот.';
+      return res;
+    } catch (e) {
+      _deviceEnrollError = e.toString();
+      return null;
+    } finally {
+      _deviceEnrollBusy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Импортирует зашифрованный и подписанный пакет `.tachyon-bundle` (`TACHYON-BUNDLE-V1`).
+  /// При любой ошибке проверки или валидации сохраняет действующий LKG-профиль без изменений.
+  Future<bool> importEncryptedDeviceBundle(
+    String rawJson, {
+    String? trustedPanelPubKey,
+    String? expectedPanelFp,
+    int? nowUnixSecs,
+  }) async {
+    _deviceEnrollBusy = true;
+    _deviceEnrollError = '';
+    _deviceEnrollNotice = '';
+    notifyListeners();
+
+    try {
+      final outcome = await _deviceEnrollment.importEncryptedBundle(
+        rawJson,
+        trustedPanelPubKey: trustedPanelPubKey,
+        expectedPanelFp: expectedPanelFp,
+        nowUnixSecs: nowUnixSecs,
+      );
+
+      await _applyEnrolledProfilePayload(
+        session: outcome.candidateSession,
+        payload: outcome.opened.payload,
+        profileVersion: outcome.opened.header.profileVersion,
+        subRemark: outcome.opened.header.subRemark,
+        subExpiresAt: outcome.opened.header.subExpiresAt,
+      );
+
+      var finalSession = outcome.candidateSession;
+      await _deviceEnrollment.commitImportedBundleSession(finalSession);
+
+      final ack = await _deviceEnrollment.createOfflineVersionAck(
+        overrideSession: finalSession,
+        appliedVersion: outcome.opened.header.profileVersion,
+        bundleId: outcome.opened.header.bundleId,
+      );
+      _lastOfflineAckUri = ack.uri;
+      _lastOfflineAckJson = ack.ackJson;
+
+      if (finalSession.canUseHttps) {
+        try {
+          await _deviceEnrollment.sendDeviceAck(
+            overrideSession: finalSession,
+            appliedVersion: outcome.opened.header.profileVersion,
+            status: 'applied',
+            channel: 'https',
+            vpnConnected: _tunnel.status == VpnStatus.connected,
+          );
+          finalSession = finalSession.copyWith(pendingHttpsAck: false);
+          await _deviceEnrollment.saveSession(finalSession);
+        } catch (_) {}
+      }
+
+      _deviceEnrollNotice =
+          'Пакет .tachyon-bundle применён (профиль v${outcome.opened.header.profileVersion})';
+      return true;
+    } catch (e) {
+      _deviceEnrollError = e.toString();
+      return false;
+    } finally {
+      _deviceEnrollBusy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Формирует подписанную квитанцию `.tachyon-ack` (`tachyon://ack/...`) о применённой версии.
+  Future<OfflineAckResult?> generateOfflineVersionAck() async {
+    _deviceEnrollError = '';
+    try {
+      final ack = await _deviceEnrollment.createOfflineVersionAck();
+      _lastOfflineAckUri = ack.uri;
+      _lastOfflineAckJson = ack.ackJson;
+      _deviceEnrollNotice = 'Квитанция .tachyon-ack для версии v${ack.appliedVersion} готова';
+      notifyListeners();
+      return ack;
+    } catch (e) {
+      _deviceEnrollError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  /// Отвязывает текущее устройство, удаляя его профиль и ключи из защищённого хранилища.
+  Future<void> unlinkEnrolledDevice() async {
+    _deviceEnrollBusy = true;
+    _deviceEnrollError = '';
+    _deviceEnrollNotice = '';
+    notifyListeners();
+
+    try {
+      final existing = _deviceEnrollment.session;
+      if (existing != null) {
+        final subId = deviceSubEntryId(existing.deviceId);
+        final nextProfiles =
+            _settings.profiles.where((p) => p.subscriptionId != subId).toList(growable: false);
+        final nextSubs =
+            _settings.subscriptions.where((s) => s.id != subId).toList(growable: false);
+        var nextSelected = _settings.selectedProfileId;
+        if (nextSelected == 'auto:$subId' ||
+            (nextSelected.isNotEmpty &&
+                !nextSelected.startsWith('auto:') &&
+                !nextProfiles.any((p) => p.id == nextSelected))) {
+          nextSelected = nextProfiles.isNotEmpty ? nextProfiles.first.id : '';
+        }
+        await _update(
+          _settings.copyWith(
+            profiles: nextProfiles,
+            subscriptions: nextSubs,
+            selectedProfileId: nextSelected,
+          ),
+        );
+        if (filesDirPath.isNotEmpty) {
+          try {
+            final cacheFile = File('$filesDirPath/subs/$subId.txt');
+            if (await cacheFile.exists()) {
+              await cacheFile.delete();
+            }
+          } catch (_) {}
+        }
+      }
+      await _deviceEnrollment.clearEnrollment(rotateKeys: true);
+      _lastOfflineReqUri = '';
+      _lastOfflineReqJson = '';
+      _lastOfflineAckUri = '';
+      _lastOfflineAckJson = '';
+      _deviceEnrollNotice = 'Устройство отвязано';
+    } finally {
+      _deviceEnrollBusy = false;
+      notifyListeners();
+    }
+  }
+
+  List<String> _extractSharedCredentialProtocols(Map<String, dynamic> payload) {
+    final raw = payload['shared_credential_protocols'];
+    if (raw is! List) return const [];
+    return [
+      for (final item in raw)
+        if (item != null && item.toString().trim().isNotEmpty) item.toString().trim(),
+    ];
+  }
+
+  Future<void> _applyEnrolledProfilePayload({
+    required EnrolledDeviceSession session,
+    required Map<String, dynamic> payload,
+    required int profileVersion,
+    String subRemark = '',
+    int subExpiresAt = 0,
+  }) async {
+    final schemaVersion = (payload['schema_version'] as num?)?.toInt() ?? 0;
+    if (schemaVersion != deviceAuthProtocolVersion) {
+      throw FormatException('Неподдерживаемая схема профиля устройства: $schemaVersion');
+    }
+
+    final subId = deviceSubEntryId(session.deviceId);
+    final parser = LinkParser();
+    var parsed = <Profile>[];
+
+    final rawConfig = payload['config'];
+    if (rawConfig is Map) {
+      final cfgMap = Map<String, dynamic>.from(rawConfig);
+      final nodeMaps = <Map<String, dynamic>>[];
+      void collectNodes(Object? rawList) {
+        if (rawList is! List) return;
+        for (final item in rawList) {
+          if (item is! Map) continue;
+          final m = Map<String, dynamic>.from(item);
+          final ty = (m['type'] ?? '').toString().trim().toLowerCase();
+          if (ty.isEmpty || const {'direct', 'block', 'dns', 'selector'}.contains(ty)) {
+            continue;
+          }
+          nodeMaps.add(m);
+        }
+      }
+
+      collectNodes(cfgMap['outbounds']);
+      collectNodes(cfgMap['endpoints']);
+      if (nodeMaps.isNotEmpty) {
+        parsed = parser.parseEngineNodes(nodeMaps, const [], subscriptionId: subId);
+      }
+      if (parsed.isEmpty) {
+        parsed = parser.parseSubscription(jsonEncode(cfgMap), subscriptionId: subId);
+      }
+    }
+
+    if (parsed.isEmpty && payload['uris'] is List) {
+      final uris = [
+        for (final u in payload['uris'] as List)
+          if (u != null && u.toString().trim().isNotEmpty) u.toString().trim(),
+      ];
+      if (uris.isNotEmpty) {
+        parsed = parser.parseSubscription(uris.join('\n'), subscriptionId: subId);
+      }
+    }
+
+    if (parsed.isEmpty) {
+      throw const FormatException('Профиль устройства не содержит ни одного рабочего узла');
+    }
+
+    // Валидируем кандидатную конфигурацию до замены активного LKG-профиля.
+    final prevSub = _settings.subscriptions.where((s) => s.id == subId).firstOrNull;
+    final subTitle = subRemark.trim().isNotEmpty
+        ? subRemark.trim()
+        : (prevSub?.name.isNotEmpty == true
+            ? prevSub!.name
+            : (session.subId.isNotEmpty ? 'Telegram (${session.subId})' : 'Telegram'));
+    final candidateSub = (prevSub ?? SubscriptionEntry(id: subId, url: '')).copyWith(
+      url: '',
+      name: subTitle,
+      expireUnix: subExpiresAt > 0 ? subExpiresAt : (prevSub?.expireUnix ?? 0),
+      updatedAt: _now().millisecondsSinceEpoch,
+    );
+
+    final candidateConfig = RuntimeConfig(
+      profile: parsed.first,
+      routingMode: _settings.routingMode,
+      dns: _settings.dns,
+      ruleSets: _settings.ruleSets,
+      logLevel: _settings.logLevel == 'warn' ? 'info' : _settings.logLevel,
+      mtu: _settings.mtu,
+      desync: _settings.desync,
+      subscriptions: const [],
+      allSubscriptions: [
+        for (final s in _settings.subscriptions)
+          if (s.id != subId) s,
+        candidateSub,
+      ],
+      filesDir: filesDirPath,
+      appRoutes: _settings.appRoutes,
+      serviceRoutes: _settings.serviceRoutes,
+      customRules: _settings.customRules,
+      allowLan: _settings.allowLan,
+      proxyOnly: _settings.proxyOnly,
+      detourProfile: _settings.detourProfile,
+      extraProfiles: parsed,
+      proxyTlsFragment: _settings.proxyTlsFragment,
+      balancer: _settings.balancer,
+      activeNetworkType: _lastNetType,
+      trustedWifiSsids: _settings.trustedWifiSsids,
+      trustedWifiBssids: _settings.trustedWifiBssids,
+      trustedWifiDirectRule: _settings.trustedWifiDirectRule,
+      directOnExpensive: _settings.directOnExpensive,
+      directOnConstrained: _settings.directOnConstrained,
+    );
+
+    final encodedCandidate = candidateConfig.encode(
+      suppressFakeIp: _upstreamFakeIpDetected,
+      adBlockEnabled: _settings.adBlockEnabled,
+    );
+    final check = await bridge.check(encodedCandidate);
+    if (!check.ok && !check.error.contains('MissingPluginException')) {
+      throw FormatException('Конфигурация v$profileVersion отклонена движком: ${check.error}');
+    }
+
+    final prevScopes = <String, String>{
+      for (final p in _settings.profiles)
+        if (p.subscriptionId == subId && p.networkScope != 'all')
+          '${p.name}|${p.server}|${p.port}': p.networkScope,
+    };
+    final scopedFresh = prevScopes.isEmpty
+        ? parsed
+        : [
+            for (final p in parsed)
+              if (prevScopes.containsKey('${p.name}|${p.server}|${p.port}'))
+                Profile.fromJson({
+                  ...p.toJson(),
+                  'extra': {
+                    ...p.extra,
+                    'network_scope': prevScopes['${p.name}|${p.server}|${p.port}'],
+                  },
+                })
+              else
+                p,
+          ];
+
+    final prevOutboundsJson = jsonEncode(
+      buildSubOutboundsForCache(_settings.profiles.where((p) => p.subscriptionId == subId).toList()),
+    );
+    final nextOutboundsList = buildSubOutboundsForCache(scopedFresh);
+    final nextOutboundsJson = jsonEncode(nextOutboundsList);
+    final nodesChanged = prevOutboundsJson != nextOutboundsJson;
+
+    if (filesDirPath.isNotEmpty) {
+      try {
+        final cacheFile = File('$filesDirPath/subs/$subId.txt');
+        await cacheFile.parent.create(recursive: true);
+        await cacheFile.writeAsString(nextOutboundsJson);
+      } catch (_) {}
+    }
+
+    final otherProfiles = _settings.profiles.where((p) => p.subscriptionId != subId).toList();
+    final updatedProfiles = [...otherProfiles, ...scopedFresh];
+    final updatedSubs = [
+      for (final s in _settings.subscriptions)
+        if (s.id != subId) s,
+      candidateSub,
+    ];
+
+    final keepSelected = _settings.selectedProfileId.startsWith('auto:') ||
+        updatedProfiles.any((p) => p.id == _settings.selectedProfileId);
+    final nextSelected = keepSelected ? _settings.selectedProfileId : scopedFresh.first.id;
+
+    await _update(
+      _settings.copyWith(
+        profiles: updatedProfiles,
+        subscriptions: updatedSubs,
+        selectedProfileId: nextSelected,
+      ),
+    );
+
+    final usesThisSub = nextSelected == 'auto:all' ||
+        nextSelected == 'auto:$subId' ||
+        scopedFresh.any((p) => p.id == nextSelected);
+    if (_tunnel.status.isActive &&
+        _settings.routingMode != RoutingMode.desync &&
+        usesThisSub &&
+        nodesChanged) {
+      await _restartActiveTunnel();
+    }
   }
 
   /// Поиск роутера Tachyon в локальной сети по `:1680/api/discovery` с таймаутом 800 мс.

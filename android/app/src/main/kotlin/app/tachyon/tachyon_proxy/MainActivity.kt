@@ -1,5 +1,6 @@
 package app.tachyon.tachyon_proxy
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -11,6 +12,9 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.util.LruCache
 import androidx.activity.result.contract.ActivityResultContracts
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -26,9 +30,14 @@ import org.tachyon.vpn.WifiSsidHelper
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.KeyStore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Мост между Flutter и нативным слоем.
@@ -53,6 +62,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var pendingFileResult: MethodChannel.Result? = null
     private var pendingWifiPermResult: MethodChannel.Result? = null
     private var pendingInstallApkFileName: String? = null
+    private val secureVaultLock = Any()
 
     private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "tachyon-io").apply { isDaemon = true }
@@ -389,6 +399,9 @@ class MainActivity : FlutterFragmentActivity() {
                         pendingCmd = null
                         result.success(cmd)
                     }
+                    "secureStoreWrite" -> handleSecureStoreWrite(call, result)
+                    "secureStoreRead" -> handleSecureStoreRead(call, result)
+                    "secureStoreDelete" -> handleSecureStoreDelete(call, result)
                     else -> result.notImplemented()
                 }
             }
@@ -1191,10 +1204,106 @@ class MainActivity : FlutterFragmentActivity() {
         raw.substringBefore('+').removePrefix("v").trim()
     }.getOrDefault("")
 
+    private fun getOrCreateVaultMasterKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = ks.getEntry(KEYSTORE_ALIAS_DEVICE_AUTH, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) {
+            return existing.secretKey
+        }
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS_DEVICE_AUTH,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    private fun handleSecureStoreWrite(call: MethodCall, result: MethodChannel.Result) {
+        val key = call.argument<String>("key")?.trim().orEmpty()
+        val value = call.argument<String>("value")
+        if (key.isEmpty() || value == null) {
+            result.success(false)
+            return
+        }
+        submitTask(ioExecutor, Runnable {
+            val ok = runCatching {
+                synchronized(secureVaultLock) {
+                    val masterKey = getOrCreateVaultMasterKey()
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+                    val iv = cipher.iv
+                    val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+                    val combined = ByteArray(iv.size + encrypted.size)
+                    System.arraycopy(iv, 0, combined, 0, iv.size)
+                    System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
+                    val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
+                    val prefs = getSharedPreferences(PREFS_SECURE_VAULT, Context.MODE_PRIVATE)
+                    prefs.edit().putString(key, encoded).commit()
+                }
+            }.getOrDefault(false)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(ok)
+            }
+        })
+    }
+
+    private fun handleSecureStoreRead(call: MethodCall, result: MethodChannel.Result) {
+        val key = call.argument<String>("key")?.trim().orEmpty()
+        if (key.isEmpty()) {
+            result.success(null)
+            return
+        }
+        submitTask(ioExecutor, Runnable {
+            val plain = runCatching {
+                synchronized(secureVaultLock) {
+                    val prefs = getSharedPreferences(PREFS_SECURE_VAULT, Context.MODE_PRIVATE)
+                    val encoded = prefs.getString(key, null) ?: return@synchronized null
+                    val combined = Base64.decode(encoded, Base64.NO_WRAP)
+                    if (combined.size <= 12) return@synchronized null
+                    val iv = combined.copyOfRange(0, 12)
+                    val ciphertext = combined.copyOfRange(12, combined.size)
+                    val masterKey = getOrCreateVaultMasterKey()
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(128, iv))
+                    String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(plain)
+            }
+        })
+    }
+
+    private fun handleSecureStoreDelete(call: MethodCall, result: MethodChannel.Result) {
+        val key = call.argument<String>("key")?.trim().orEmpty()
+        if (key.isEmpty()) {
+            result.success(false)
+            return
+        }
+        submitTask(ioExecutor, Runnable {
+            val ok = runCatching {
+                synchronized(secureVaultLock) {
+                    val prefs = getSharedPreferences(PREFS_SECURE_VAULT, Context.MODE_PRIVATE)
+                    prefs.edit().remove(key).commit()
+                }
+            }.getOrDefault(false)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) result.success(ok)
+            }
+        })
+    }
+
     companion object {
         private const val CHANNEL_VPN = "app.tachyon.proxy/vpn"
         private const val CHANNEL_EVENTS = "app.tachyon.proxy/events"
         private const val REQUEST_VPN_PERMISSION = 4711
         private const val LOG_FILE_NAME = "tachyon.log"
+        private const val KEYSTORE_ALIAS_DEVICE_AUTH = "tachyon_device_auth_k1"
+        private const val PREFS_SECURE_VAULT = "tachyon_secure_vault"
     }
 }

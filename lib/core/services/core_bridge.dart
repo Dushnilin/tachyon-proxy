@@ -205,6 +205,64 @@ class CoreBridge {
   /// Кэш иконок установленных приложений.
   final Map<String, Uint8List?> _iconCache = {};
 
+  /// Резервное хранилище в памяти для headless/unit-тестов без нативного MethodChannel.
+  static final Map<String, String> _memorySecureStore = {};
+
+  /// Записывает секрет в защищённое хранилище ОС (Android Keystore AES-GCM / iOS Keychain).
+  Future<bool> secureStoreWrite(String key, String value) async {
+    final cleanKey = key.trim();
+    if (cleanKey.isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<bool>('secureStoreWrite', {
+            'key': cleanKey,
+            'value': value,
+          }) ??
+          false;
+    } on MissingPluginException {
+      _memorySecureStore[cleanKey] = value;
+      return true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Читает секрет из защищённого хранилища ОС (Android Keystore AES-GCM / iOS Keychain).
+  Future<String?> secureStoreRead(String key) async {
+    final cleanKey = key.trim();
+    if (cleanKey.isEmpty) return null;
+    try {
+      return await _channel.invokeMethod<String>('secureStoreRead', {
+        'key': cleanKey,
+      });
+    } on MissingPluginException {
+      return _memorySecureStore[cleanKey];
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Удаляет секрет из защищённого хранилища ОС.
+  Future<bool> secureStoreDelete(String key) async {
+    final cleanKey = key.trim();
+    if (cleanKey.isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<bool>('secureStoreDelete', {
+            'key': cleanKey,
+          }) ??
+          false;
+    } on MissingPluginException {
+      _memorySecureStore.remove(cleanKey);
+      return true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Очищает тестовое in-memory хранилище (для изоляции unit-тестов).
+  static void clearTestMemorySecureStore() {
+    _memorySecureStore.clear();
+  }
+
   /// Поднимает туннель.
   ///
   /// Возвращает текст ошибки, если запуск не удался; null — успех.

@@ -5,6 +5,7 @@ import Flutter
 import Network
 import NetworkExtension
 import PhotosUI
+import Security
 import UIKit
 #if canImport(UniformTypeIdentifiers)
 import UniformTypeIdentifiers
@@ -117,6 +118,25 @@ import UniformTypeIdentifiers
     }
 
     func handleIncomingURL(_ url: URL) {
+        if url.isFileURL {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let fileSize = attrs[.size] as? NSNumber,
+               fileSize.intValue <= 4 * 1024 * 1024,
+               let data = try? Data(contentsOf: url),
+               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                if let sink = eventSink {
+                    sink(["type": "deeplink", "url": text])
+                } else {
+                    pendingLaunchLink = text
+                }
+                return
+            }
+        }
         let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
         if let sink = eventSink {
@@ -450,6 +470,31 @@ import UniformTypeIdentifiers
             } else {
                 result("error: файл \(fileName) не найден")
             }
+
+        case "secureStoreWrite":
+            let key = (args?["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let value = args?["value"] as? String
+            if key.isEmpty || value == nil {
+                result(false)
+                return
+            }
+            result(writeKeychainSecret(key: key, value: value!))
+
+        case "secureStoreRead":
+            let key = (args?["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if key.isEmpty {
+                result(nil)
+                return
+            }
+            result(readKeychainSecret(key: key))
+
+        case "secureStoreDelete":
+            let key = (args?["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if key.isEmpty {
+                result(false)
+                return
+            }
+            result(deleteKeychainSecret(key: key))
 
         default:
             result(FlutterMethodNotImplemented)
@@ -1405,6 +1450,49 @@ import UniformTypeIdentifiers
         guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
         return String(data: data, encoding: .utf8)
     }
+
+    private static let keychainService = "app.tachyon.proxy.device_auth"
+
+    private func writeKeychainSecret(key: String, value: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: key,
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        return status == errSecSuccess
+    }
+
+    private func readKeychainSecret(key: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func deleteKeychainSecret(key: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: key,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 }
 
 // MARK: - Gallery QR Picker Delegate
@@ -1602,6 +1690,11 @@ extension AppDelegate {
             }
             if let fptnType = UTType(filenameExtension: "fptn") {
                 types.insert(fptnType, at: 0)
+            }
+            for ext in ["tachyon-bundle", "tachyon-req", "tachyon-ack"] {
+                if let customType = UTType(filenameExtension: ext) {
+                    types.insert(customType, at: 0)
+                }
             }
             picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
             #else

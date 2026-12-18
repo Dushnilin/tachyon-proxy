@@ -29,6 +29,51 @@ class _VpsTestController extends AppController {
 }
 
 void main() {
+  test('matches each VPS subscription URL to the reported HTTPS port', () {
+    final token = 'a' * 48;
+    final primary = 'https://8.8.4.4:8443/sub/$token';
+    final reply = {
+      'STATUS': 'subscriptions',
+      'PORT': '8443',
+      'PRIMARY': primary,
+      'BACKUP': primary,
+      'PREVIOUS': primary,
+    };
+    final result = VpsResult.fromReply(reply, '8.8.4.4', 'fingerprint');
+    expect(result.publicPort, 8443);
+    expect(result.primary, primary);
+    expect(
+      VpsResult.fromReply({'STATUS': 'ready'}, '8.8.4.4', '').publicPort,
+      443,
+    );
+    for (final url in [
+      'https://8.8.4.4/sub/$token',
+      'https://8.8.4.4:9443/sub/$token',
+      'https://8.8.8.8:8443/sub/$token',
+    ]) {
+      expect(
+        () => VpsResult.fromReply({...reply, 'PRIMARY': url}, '8.8.4.4', ''),
+        throwsA(isA<VpsFailure>()),
+      );
+    }
+    expect(
+      () => VpsResult.fromReply({...reply, 'PORT': '65536'}, '8.8.4.4', ''),
+      throwsA(isA<VpsFailure>()),
+    );
+    expect(
+      VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
+        'VPS_GUEST $primary',
+      ], publicPort: 8443).guestUrl,
+      primary,
+    );
+    expect(
+      () => VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
+        'VPS_GUEST $primary',
+      ]),
+      throwsA(isA<VpsFailure>()),
+    );
+  });
+
   test('uses recognized server reasons only for preflight failures', () {
     expect(
       VpsFailure.fromReply('preflight', 'existing_tachyon').code,

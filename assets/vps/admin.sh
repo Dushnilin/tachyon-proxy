@@ -110,7 +110,7 @@ commit_admin() {
     while read -r token; do
         install -m 0640 -g www-data "$txn/$token" "$web/.feed-next"
         mv -Tf "$web/.feed-next" "$web/sub/$token"
-        printf 'url = "https://%s/sub/%s"\n' "$ip" "$token" |
+        printf 'url = "%s/sub/%s"\n' "$subscription_origin" "$token" |
             curl --noproxy '*' -fsS --max-time 10 -K - | cmp -s - "$txn/$token"
     done < "$txn/added"
     if [[ -s $txn/removed ]]; then
@@ -193,7 +193,7 @@ admin() {
         token=$(guest_token "$cfg/core.json" "$arg")
         [[ -s $web/sub/$token ]] || die 'Guest feed missing'
         if [[ $action == issue ]]; then
-            printf 'VPS_GUEST https://%s/sub/%s\n' "$ip" "$token"
+            printf 'VPS_GUEST %s/sub/%s\n' "$subscription_origin" "$token"
             return 0
         fi
         cp "$web/sub/$token" "$stage/feed"
@@ -225,6 +225,6 @@ admin() {
     validate_layout "$stage/new.json"
     check_config "$stage/new.json" "$core"
     commit_admin
-    if [[ $action == add ]]; then printf 'VPS_GUEST https://%s/sub/%s\n' "$ip" "$token"
+    if [[ $action == add ]]; then printf 'VPS_GUEST %s/sub/%s\n' "$subscription_origin" "$token"
     else printf 'VPS_DONE ok\n'; fi
 }

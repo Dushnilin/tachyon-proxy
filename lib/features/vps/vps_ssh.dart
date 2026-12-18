@@ -20,15 +20,69 @@ enum VpsStatus { ready, healthy, unhealthy, subscriptions }
 
 enum VpsSubscriptionRole { primary, backup }
 
+bool _validPublicPort(int port) =>
+    port <= 65535 &&
+    (port == 443 || port >= 1024) &&
+    !const {8448, 8459, 27710, 19443}.contains(port);
+
+int _publicPortFromReply(String? text) {
+  if (text == null) return 443;
+  final port = int.tryParse(text);
+  if (port == null || '$port' != text || !_validPublicPort(port)) {
+    throw const VpsFailure('remote');
+  }
+  return port;
+}
+
+bool _validSubscriptionUrl(String url, String address, int port) {
+  final authority = port == 443 ? address : '$address:$port';
+  final pattern = RegExp(
+    '^https://${RegExp.escape(authority)}/sub/[0-9a-f]{48}\$',
+  );
+  return pattern.stringMatch(url) == url;
+}
+
 class VpsResult {
   const VpsResult(
     this.status, {
     required this.sshIdentity,
+    required this.publicPort,
     this.primary,
     this.backup,
     this.previous,
   });
 
+  factory VpsResult.fromReply(
+    Map<String, String> reply,
+    String address,
+    String fingerprint,
+  ) {
+    final status = VpsStatus.values
+        .where((status) => status.name == reply['STATUS'])
+        .firstOrNull;
+    if (status == null) throw const VpsFailure('remote');
+    final port = _publicPortFromReply(reply['PORT']);
+    for (final key in ['PRIMARY', 'BACKUP', 'PREVIOUS']) {
+      final link = reply[key];
+      if (link != null && !_validSubscriptionUrl(link, address, port)) {
+        throw const VpsFailure('remote');
+      }
+    }
+    if (status == VpsStatus.subscriptions &&
+        (reply['PRIMARY'] == null || reply['BACKUP'] == null)) {
+      throw const VpsFailure('remote');
+    }
+    return VpsResult(
+      status,
+      sshIdentity: '$address@$fingerprint',
+      publicPort: port,
+      primary: reply['PRIMARY'],
+      backup: reply['BACKUP'],
+      previous: reply['PREVIOUS'],
+    );
+  }
+
+  final int publicPort;
   final VpsStatus status;
   final String sshIdentity;
   final String? primary;
@@ -55,6 +109,8 @@ class VpsFailure implements Exception {
     'tcp_ports_busy',
     'udp_ports_busy',
     'http_port_busy',
+    'public_port_busy',
+    'no_alternative_port',
   };
 
   factory VpsFailure.fromReply(String? phase, String? reason) => VpsFailure(
@@ -161,6 +217,7 @@ class VpsSsh {
     required Future<bool> Function(String) confirmHostKey,
     required void Function(String) onStep,
     bool replaceChangedKey = false,
+    int? publicPort,
   }) => _execute(
     host: host,
     password: password,
@@ -169,8 +226,9 @@ class VpsSsh {
     confirmHostKey: confirmHostKey,
     onStep: onStep,
     replaceChangedKey: replaceChangedKey,
+    publicPort: publicPort,
     parse: (reply, _, fingerprint) =>
-        _parseResult(reply, host.address, fingerprint),
+        VpsResult.fromReply(reply, host.address, fingerprint),
   );
 
   Future<VpsAdminInfo> administer({
@@ -191,7 +249,12 @@ class VpsSsh {
     ),
     confirmHostKey: confirmHostKey,
     onStep: onStep,
-    parse: (_, lines, _) => VpsAdminInfo.parse(action, host.address, lines),
+    parse: (reply, lines, _) => VpsAdminInfo.parse(
+      action,
+      host.address,
+      lines,
+      publicPort: _publicPortFromReply(reply['PORT']),
+    ),
   );
 
   Future<T> _execute<T>({
@@ -203,7 +266,11 @@ class VpsSsh {
     required void Function(String) onStep,
     required T Function(Map<String, String>, List<String>, String) parse,
     bool replaceChangedKey = false,
+    int? publicPort,
   }) async {
+    if (publicPort != null && !_validPublicPort(publicPort)) {
+      throw const VpsFailure('remote');
+    }
     if (password.isEmpty) throw const VpsFailure('password');
     final expected = (await hostKeys.read())[host.endpoint];
     final socket = await SSHSocket.connect(
@@ -254,7 +321,8 @@ class VpsSsh {
       }
 
       // Stdin belongs to the upload; package installers receive /dev/null.
-      // Only a fixed action and a validated IPv4 appear in the shell command.
+      // The action, optional port and IPv4 are validated before interpolation.
+      final portOption = publicPort == null ? '' : ' --public-port $publicPort';
       final command =
           '''
 $prefix/bin/bash -c '
@@ -265,7 +333,7 @@ $prefix/bin/bash -c '
     trap cleanup EXIT
     cat > "\$script"
     /usr/bin/timeout --kill-after=30s 600 /bin/bash "\$script" "\$@" </dev/null
-  ' tachyon-vps --app-${action.argument} ${host.address}''';
+  ' tachyon-vps --app-${action.argument}$portOption ${host.address}''';
       final session = await client
           .execute(command)
           .timeout(const Duration(seconds: 15));
@@ -310,37 +378,6 @@ $prefix/bin/bash -c '
     } finally {
       client.close();
     }
-  }
-
-  VpsResult _parseResult(
-    Map<String, String> reply,
-    String address,
-    String fingerprint,
-  ) {
-    final status = VpsStatus.values
-        .where((status) => status.name == reply['STATUS'])
-        .firstOrNull;
-    if (status == null) throw const VpsFailure('remote');
-    final pattern = RegExp(
-      '^https://${RegExp.escape(address)}/sub/[0-9a-f]{48}\$',
-    );
-    for (final key in ['PRIMARY', 'BACKUP', 'PREVIOUS']) {
-      final link = reply[key];
-      if (link != null && !pattern.hasMatch(link)) {
-        throw const VpsFailure('remote');
-      }
-    }
-    if (status == VpsStatus.subscriptions &&
-        (reply['PRIMARY'] == null || reply['BACKUP'] == null)) {
-      throw const VpsFailure('remote');
-    }
-    return VpsResult(
-      status,
-      sshIdentity: '$address@$fingerprint',
-      primary: reply['PRIMARY'],
-      backup: reply['BACKUP'],
-      previous: reply['PREVIOUS'],
-    );
   }
 }
 
@@ -418,8 +455,9 @@ class VpsAdminInfo {
   factory VpsAdminInfo.parse(
     VpsAdminAction action,
     String address,
-    List<String> lines,
-  ) {
+    List<String> lines, {
+    int publicPort = 443,
+  }) {
     List<String>? guests;
     final usage = <String, VpsBytes>{};
     VpsBytes? interfaceBytes;
@@ -450,9 +488,7 @@ class VpsAdminInfo {
           }
         case 'VPS_GUEST':
           if (guestUrl != null ||
-              !RegExp(
-                '^https://${RegExp.escape(address)}/sub/[0-9a-f]{48}\$',
-              ).hasMatch(value)) {
+              !_validSubscriptionUrl(value, address, publicPort)) {
             throw const VpsFailure('remote');
           }
           guestUrl = value;

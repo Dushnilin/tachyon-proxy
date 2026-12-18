@@ -29,6 +29,7 @@ class _VpsScreenState extends State<VpsScreen> {
   String _step = '';
   String _message = '';
   VpsStatus? _status;
+  int _publicPort = 443;
   VpsResult? _subscriptions;
   VpsAdminInfo? _admin;
   List<VpsHost> _servers = [];
@@ -98,7 +99,7 @@ class _VpsScreenState extends State<VpsScreen> {
 
   Future<void> _run(VpsAction action, {bool replaceChangedKey = false}) =>
       _withHost((host, client) async {
-        if (action == VpsAction.status) {
+        if (action == VpsAction.status || action == VpsAction.install) {
           _status = null;
           _subscriptions = null;
           _admin = null;
@@ -109,6 +110,7 @@ class _VpsScreenState extends State<VpsScreen> {
           password: _password.text,
           action: action,
           replaceChangedKey: replaceChangedKey,
+          publicPort: action == VpsAction.install ? _publicPort : null,
           installer: asset.buffer.asUint8List(
             asset.offsetInBytes,
             asset.lengthInBytes,
@@ -118,6 +120,7 @@ class _VpsScreenState extends State<VpsScreen> {
         );
         if (!mounted) return;
         if (result.status != VpsStatus.subscriptions) _status = result.status;
+        _publicPort = result.publicPort;
         if (result.primary case final String primary) {
           _subscriptions = result;
           await widget.controller.importVpsSubscription(
@@ -406,8 +409,8 @@ class _VpsScreenState extends State<VpsScreen> {
       title: _tr('Установить Tachyon?', 'Install Tachyon?'),
       content: Text(
         _tr(
-          'На VPS будут установлены Tachyon и Nginx, выпущен TLS-сертификат и включён автозапуск. Установка займёт несколько минут.',
-          'This installs Tachyon and Nginx, issues a TLS certificate and enables startup at boot. Setup can take several minutes.',
+          'Tachyon будет использовать порт $_publicPort по TCP и UDP. Мастер настроит Nginx, выпустит TLS-сертификат и включит автозапуск.',
+          'Tachyon will use port $_publicPort over TCP and UDP. Setup configures Nginx, issues a TLS certificate and enables startup at boot.',
         ),
       ),
       accept: _tr('Установить', 'Install'),
@@ -528,16 +531,24 @@ class _VpsScreenState extends State<VpsScreen> {
       'No managed Tachyon installation was found on the VPS.',
     ),
     'tcp_ports_busy' => _tr(
-      'На VPS занят один из нужных TCP-портов (443, 8448, 8459, 27710, 19443).',
-      'A required TCP port is busy (443, 8448, 8459, 27710 or 19443).',
+      'На VPS занят один из нужных TCP-портов (8448, 8459, 27710, 19443).',
+      'A required TCP port is busy (8448, 8459, 27710 or 19443).',
     ),
     'udp_ports_busy' => _tr(
-      'На VPS занят UDP-порт 443 или 27710.',
-      'UDP port 443 or 27710 is busy on the VPS.',
+      'На VPS занят UDP-порт 27710.',
+      'UDP port 27710 is busy on the VPS.',
     ),
     'http_port_busy' => _tr(
       'TCP-порт 80 на VPS занят службой, отличной от Nginx.',
       'TCP port 80 is used by a service other than Nginx.',
+    ),
+    'public_port_busy' => _tr(
+      'Выбранный порт уже занят. Проверьте VPS ещё раз, чтобы подобрать порт.',
+      'The selected port is now busy. Check the VPS again to select a port.',
+    ),
+    'no_alternative_port' => _tr(
+      'Порт 443 занят, и мастер не нашёл свободный порт среди проверенных.',
+      'Port 443 is busy, and no free port was found among the alternatives.',
     ),
     'preflight' => _tr(
       'Проверка VPS не прошла. Проверьте дистрибутив, назначенный IPv4, свободные порты и наличие другой установки.',
@@ -569,10 +580,16 @@ class _VpsScreenState extends State<VpsScreen> {
   };
 
   String? _statusLabel() => switch (_status) {
-    VpsStatus.ready => _tr(
-      'VPS готов к установке.',
-      'The VPS is ready for setup.',
-    ),
+    VpsStatus.ready =>
+      _publicPort == 443
+          ? _tr(
+              'VPS готов к установке. Будет использован порт 443 по TCP и UDP.',
+              'The VPS is ready. Setup will use port 443 over TCP and UDP.',
+            )
+          : _tr(
+              'Порт 443 занят. Для установки доступен порт $_publicPort по TCP и UDP.',
+              'Port 443 is busy. Port $_publicPort is available over TCP and UDP.',
+            ),
     VpsStatus.healthy => _tr(
       'Tachyon работает. HTTPS-подписка доступна с VPS.',
       'Tachyon is running. The HTTPS subscription is reachable from the VPS.',
@@ -590,6 +607,7 @@ class _VpsScreenState extends State<VpsScreen> {
     setState(() {
       _keyChanged = false;
       _status = null;
+      _publicPort = 443;
       _subscriptions = null;
       _admin = null;
       _message = '';
@@ -725,7 +743,14 @@ class _VpsScreenState extends State<VpsScreen> {
               if (_status == VpsStatus.ready)
                 FilledButton.tonal(
                   onPressed: _busy ? null : _install,
-                  child: Text(_tr('Установить Tachyon', 'Install Tachyon')),
+                  child: Text(
+                    _publicPort == 443
+                        ? _tr('Установить Tachyon', 'Install Tachyon')
+                        : _tr(
+                            'Установить на порту $_publicPort',
+                            'Install on port $_publicPort',
+                          ),
+                  ),
                 ),
               if (managed) ...[
                 OutlinedButton(

@@ -20,6 +20,7 @@ phase=preflight
 stage=
 created=0
 app_action=
+public_port=443
 
 die() {
     printf 'Ошибка (%s): %s\n' "$phase" "$*" >&2
@@ -49,6 +50,39 @@ valid_public_ipv4() {
        !(a == 203 && b == 0 && c == 113) ))
 }
 
+valid_public_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] &&
+        (( $1 <= 65535 && ($1 == 443 || $1 >= 1024) )) &&
+        [[ $1 != 8448 && $1 != 8459 && $1 != 27710 && $1 != 19443 ]]
+}
+
+set_subscription_origin() {
+    subscription_origin="https://$ip"
+    if [[ $public_port != 443 ]]; then subscription_origin+=":$public_port"; fi
+}
+
+public_port_free() {
+    local tcp udp
+    tcp=$(ss -H -ltn "sport = :$1") || die 'Не удалось проверить TCP-порты.'
+    udp=$(ss -H -lun "sport = :$1") || die 'Не удалось проверить UDP-порты.'
+    [[ -z $tcp && -z $udp ]]
+}
+
+suggest_public_port() {
+    local candidate
+    for candidate in 8443 9443 {10443..10543}; do
+        if public_port_free "$candidate"; then
+            public_port=$candidate
+            return 0
+        fi
+    done
+    return 1
+}
+
+emit_public_port() {
+    if [[ -n $app_action ]]; then printf 'TACHYON_VPS_PORT %s\n' "$public_port"; fi
+}
+
 render_payload() {
     local path_ws=$1 path_xhttp=$2 sid=$3 keys=$4 u_ws=$5 u_xhttp=$6 u_tcp=$7 u_quic=$8 hy_pass=$9
     local public
@@ -56,7 +90,7 @@ render_payload() {
     [[ ${#public} == 43 ]] || die 'Не удалось сгенерировать ключи Reality.'
     jq -n --arg ip "$ip" --arg host "$handshake" --arg sid "$sid" --rawfile rk "$keys" \
       --arg ws "$path_ws" --arg xhttp "$path_xhttp" --arg uw "$u_ws" --arg ux "$u_xhttp" \
-      --arg ut "$u_tcp" --arg uq "$u_quic" --rawfile hp "$hy_pass" '
+      --arg ut "$u_tcp" --arg uq "$u_quic" --rawfile hp "$hy_pass" --argjson public_port "$public_port" '
       def cert($alpn): {enabled:true,alpn:$alpn,
           certificate_path:"/run/credentials/tachyon-node.service/tls.pem",
           key_path:"/run/credentials/tachyon-node.service/tls.key"};
@@ -74,7 +108,7 @@ render_payload() {
         {tag:"tewfai-quic",type:"tewfai",listen:$ip,listen_port:27710,users:[{uuid:$uq}],
          transport:["quic","tcp"],morph_profile:"auto",shaper:{mode:"adaptive"},mtu:1380,
          inner_cipher:"aes-256-gcm",fec:true,pqc:true,tls:cert(["h3","h2","http/1.1"]),quic:{tls:cert(["h3"])}},
-        {tag:"hysteria2-backup",type:"hysteria2",listen:$ip,listen_port:443,
+        {tag:"hysteria2-backup",type:"hysteria2",listen:$ip,listen_port:$public_port,
          users:[{name:"Client",password:($hp|rtrimstr("\n"))}],tls:cert(["h3"])}],
        outbounds:[{type:"direct",tag:"direct",inet4_bind_address:$ip}],
        route:{default_domain_resolver:"public",
@@ -83,12 +117,12 @@ render_payload() {
     {
         printf 'vless://%s@%s:8448?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&mode=auto&path=%%2Fxhttp%%2F%s#VLESS%%20REALITY%%20XHTTP\n' \
           "$u_xhttp" "$ip" "$handshake" "$public" "$sid" "${path_xhttp#/xhttp/}"
-        printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%%2Fws%%2F%s#VLESS%%20WS%%20TLS\n' \
-          "$u_ws" "$ip" "$ip" "$ip" "${path_ws#/ws/}"
+        printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%%2Fws%%2F%s#VLESS%%20WS%%20TLS\n' \
+          "$u_ws" "$ip" "$public_port" "$ip" "$ip" "${path_ws#/ws/}"
         printf 'tewfai://%s@%s:8459?security=tls&sni=%s&transport=tcp&alpn=h2%%2Chttp%%2F1.1&morph_profile=auto&shaper=1#TewfAI%%20TCP%%20Morph\n' "$u_tcp" "$ip" "$ip"
         printf 'tewfai://%s@%s:27710?security=tls&sni=%s&transport=quic%%2Ctcp&alpn=h3%%2Ch2%%2Chttp%%2F1.1&fec=1&pqc=1&inner_cipher=aes-256-gcm&mtu=1380&morph_profile=auto&shaper=1#TewfAI%%20QUIC%%20%%2B%%20FEC\n' "$u_quic" "$ip" "$ip"
     } > "$stage/client-four.uris"
-    printf 'hysteria2://%s@%s:443?sni=%s#Hysteria2%%20Backup\n' "$(<"$hy_pass")" "$ip" "$ip" > "$stage/client-backup.uris"
+    printf 'hysteria2://%s@%s:%s?sni=%s#Hysteria2%%20Backup\n' "$(<"$hy_pass")" "$ip" "$public_port" "$ip" > "$stage/client-backup.uris"
 }
 
 render_http() {
@@ -100,9 +134,9 @@ render_http() {
 render_https() {
     render_http
     # All interpolated values here are installer-generated IPv4s, paths, or hex.
-    sed -e "s|@IP@|$ip|g" -e "s|@CERT@|$cert|g" -e "s|@WEB@|$web|g" -e "s|@WS@|$1|g" <<'NGINX'
+    sed -e "s|@IP@|$ip|g" -e "s|@PORT@|$public_port|g" -e "s|@CERT@|$cert|g" -e "s|@WEB@|$web|g" -e "s|@WS@|$1|g" <<'NGINX'
 server {
-    listen @IP@:443 ssl;
+    listen @IP@:@PORT@ ssl;
     server_name @IP@;
     ssl_certificate @CERT@/fullchain.pem;
     ssl_certificate_key @CERT@/privkey.pem;
@@ -137,10 +171,10 @@ installation_health() {
         systemctl is-active --quiet "$service" || return 1
         systemctl is-enabled --quiet "$service" || return 1
     done
-    for port in 80 443 8448 8459 27710 19443; do
+    for port in 80 "$public_port" 8448 8459 27710 19443; do
         [[ -n $(ss -H -ltn "sport = :$port") ]] || return 1
     done
-    for port in 443 27710; do [[ -n $(ss -H -lun "sport = :$port") ]] || return 1; done
+    for port in "$public_port" 27710; do [[ -n $(ss -H -lun "sport = :$port") ]] || return 1; done
     url=$(read_subscription subscription.url) || return 1
     subscription_health "$url" client-four.uris
 }
@@ -148,9 +182,9 @@ installation_health() {
 read_subscription() {
     local url token
     IFS= read -r url < "$cfg/$1" || return 1
-    token=${url#"https://$ip/sub/"}
+    token=${url#"$subscription_origin/sub/"}
     [[ $token =~ ^[0-9a-f]{48}$ ]] || return 1
-    printf 'https://%s/sub/%s\n' "$ip" "$token"
+    printf '%s/sub/%s\n' "$subscription_origin" "$token"
 }
 
 subscription_health() {
@@ -191,7 +225,7 @@ rotate_subscription() {
     previous=$(read_subscription subscription.url) || die 'Недоступна основная подписка.'
     candidate=$(openssl rand -hex 24)
     [[ ! -e $web/sub/$candidate ]] || die 'Не удалось выделить новый адрес подписки.'
-    url="https://$ip/sub/$candidate"
+    url="$subscription_origin/sub/$candidate"
     printf '%s %s\n' "${previous##*/}" "$candidate" > "$cfg/.subscription-rotation.next"
     mv -T -- "$cfg/.subscription-rotation.next" "$cfg/.subscription-rotation"
     # The temporary feed is outside the URL namespace.
@@ -247,13 +281,17 @@ while [[ ${1:-} == --* ]]; do
         --check) mode=check ;;
         --quiet-links) quiet=1 ;;
         --render-test) mode=render-test ;;
+        --public-port)
+            valid_public_port "${2:-}" || die 'Недопустимый порт для HTTPS и Hysteria2.'
+            public_port=$2
+            shift ;;
         --app-status) app_action=status; mode=check ;;
         --app-install) app_action=install; mode=deploy; quiet=1 ;;
         --app-subscriptions) app_action=subscriptions; mode=check ;;
         --app-restart) app_action=restart; mode=check ;;
         --app-rotate-subscription) app_action=rotate; mode=check ;;
         --app-protocol-version) printf 'TACHYON_VPS_PROTOCOL 1\n'; exit 0 ;;
-        --help) printf 'bash deploy.sh [--check] [--quiet-links] PUBLIC_IPV4\n'; exit 0 ;;
+        --help) printf 'bash deploy.sh [--check] [--quiet-links] [--public-port PORT] PUBLIC_IPV4\n'; exit 0 ;;
         *) die "Неизвестный параметр: $1" ;;
     esac
     shift
@@ -263,6 +301,7 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 [[ $# == 1 ]] && valid_public_ipv4 "$ip" || die 'Укажи один публичный IPv4: bash deploy.sh PUBLIC_IPV4'
+set_subscription_origin
 cert_name=tachyon-node-ip-$ip
 cert=/etc/letsencrypt/live/$cert_name
 
@@ -273,9 +312,15 @@ if [[ $mode == render-test ]]; then
     printf 'synthetic-only\n' > "$stage/hy"
     stub=11111111-2222-4333-8444-555555555555
     render_payload /ws/test /xhttp/test 0102030405060708 "$stage/keys" "$stub" "$stub" "$stub" "$stub" "$stage/hy"
-    jq -e --arg ip "$ip" '(.inbounds|length) == 5 and .outbounds[0].inet4_bind_address == $ip and .inbounds[3].fec' "$stage/core.json" >/dev/null
+    jq -e --arg ip "$ip" --argjson port "$public_port" '
+      (.inbounds|length) == 5 and .outbounds[0].inet4_bind_address == $ip and
+      .inbounds[3].fec and .inbounds[4].listen_port == $port
+    ' "$stage/core.json" >/dev/null
     [[ $(wc -l < "$stage/client-four.uris" | tr -d ' ') == 4 ]]
-    render_https /ws/test | awk -v ip="$ip" 'index($0,"listen "ip) {n++} END {exit n!=2}'
+    sed -n '2p' "$stage/client-four.uris" | grep -Fq "@$ip:$public_port?"
+    grep -Fq "@$ip:$public_port?" "$stage/client-backup.uris"
+    render_https /ws/test > "$stage/nginx"
+    grep -Fq "listen $ip:$public_port ssl;" "$stage/nginx"
     note 'Локальная проверка JSON, подписок и шаблона Nginx прошла.'
     exit 0
 fi
@@ -305,8 +350,17 @@ elif [[ $mode == deploy || -n $app_action ]]; then
     flock -n 9 || preflight_error busy 'На VPS выполняется другая операция Tachyon.'
 fi
 if [[ -f $cfg/.deployment-v1 ]]; then
-    [[ $(<"$cfg/.deployment-v1") == "$ip" ]] \
+    deployment=$(<"$cfg/.deployment-v1")
+    [[ ${deployment%%$'\n'*} == "$ip" ]] \
         || preflight_error mismatched_ip 'Эта установка привязана к другому адресу.'
+    public_port=443
+    if [[ $deployment == *$'\n'* ]]; then
+        public_port=${deployment#*$'\n'}
+        valid_public_port "$public_port" \
+            || preflight_error existing_config 'Недопустимый порт в настройках установки.'
+    fi
+    set_subscription_origin
+    emit_public_port
     if [[ $app_action == status ]]; then
         if [[ ! -e $cfg/.subscription-rotation && ! -d $cfg/.admin-pending ]] && installation_health; then
             app_result healthy
@@ -354,14 +408,23 @@ for path in "$cfg" "$web" "$site" "$link" "/etc/systemd/system/$unit" "/etc/syst
         preflight_error existing_config "Найдена конфликтующая конфигурация ($path)."
     fi
 done
-tcp_listeners=$(ss -H -ltn 'sport = :443 or sport = :8448 or sport = :8459 or sport = :27710 or sport = :19443')
-[[ -z $tcp_listeners ]] || preflight_error tcp_ports_busy 'Один из TCP-портов 443, 8448, 8459, 27710 или 19443 уже занят.'
-udp_listeners=$(ss -H -lun 'sport = :443 or sport = :27710')
-[[ -z $udp_listeners ]] || preflight_error udp_ports_busy 'UDP-порт 443 или 27710 уже занят.'
+tcp_listeners=$(ss -H -ltn 'sport = :8448 or sport = :8459 or sport = :27710 or sport = :19443')
+[[ -z $tcp_listeners ]] || preflight_error tcp_ports_busy 'Один из TCP-портов 8448, 8459, 27710 или 19443 уже занят.'
+udp_listeners=$(ss -H -lun 'sport = :27710')
+[[ -z $udp_listeners ]] || preflight_error udp_ports_busy 'UDP-порт 27710 уже занят.'
 listeners80=$(ss -H -ltnp 'sport = :80')
 if [[ -n $listeners80 ]] && printf '%s\n' "$listeners80" | awk '!/"nginx"/ {found=1} END {exit !found}'; then
     preflight_error http_port_busy 'TCP 80 занят другой службой.'
 fi
+if ! public_port_free "$public_port"; then
+    if [[ $app_action == status && $public_port == 443 ]]; then
+        suggest_public_port || preflight_error no_alternative_port 'Не удалось подобрать свободный порт.'
+        set_subscription_origin
+    else
+        preflight_error public_port_busy "Порт $public_port занят по TCP или UDP. Повторите проверку VPS."
+    fi
+fi
+emit_public_port
 if [[ $mode == check ]]; then
     note 'Предварительная проверка пройдена. Порты в панели провайдера этим не проверяются.'
     if [[ $app_action == status ]]; then app_result ready; fi
@@ -423,8 +486,8 @@ jq --arg cert "$cert/fullchain.pem" --arg key "$cert/privkey.pem" '
 jq -e --arg ip "$ip" 'length == 4 and all(.[]; .server == $ip) and (map(.type)|sort)==["tewfai","tewfai","vless","vless"]' \
     "$stage/subscription.check.json" >/dev/null
 for path in core.json client-four.uris client-backup.uris; do install -m 0600 "$stage/$path" "$cfg/$path"; done
-printf 'https://%s/sub/%s\n' "$ip" "$token" > "$cfg/subscription.url"
-printf 'https://%s/sub/%s\n' "$ip" "$backup_token" > "$cfg/subscription-backup.url"
+printf '%s/sub/%s\n' "$subscription_origin" "$token" > "$cfg/subscription.url"
+printf '%s/sub/%s\n' "$subscription_origin" "$backup_token" > "$cfg/subscription-backup.url"
 base64 -w0 < "$stage/client-four.uris" > "$stage/feed"
 base64 -w0 < "$stage/client-backup.uris" > "$stage/feed-backup"
 install -m 0640 -g www-data "$stage/feed" "$web/sub/$token"
@@ -496,7 +559,10 @@ for _ in {1..10}; do
     sleep 1
 done
 [[ $ready == 1 ]] || die 'Не прошла проверка служб, портов или HTTPS-подписки.'
-printf '%s\n' "$ip" > "$cfg/.deployment-v1"
+{
+    printf '%s\n' "$ip"
+    if [[ $public_port != 443 ]]; then printf '%s\n' "$public_port"; fi
+} > "$cfg/.deployment-v1"
 created=0
 note 'Готово: четыре узла, резервный Hysteria2, автозапуск и продление TLS.'
 print_links

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tachyon_proxy/app/app.dart';
 import 'package:tachyon_proxy/app/theme/app_theme.dart';
 import 'package:tachyon_proxy/core/app_controller.dart';
+import 'package:tachyon_proxy/core/services/cancellation_token.dart';
 import 'package:tachyon_proxy/core/services/core_bridge.dart';
 import 'package:tachyon_proxy/core/services/lists_repository.dart';
 import 'package:tachyon_proxy/core/services/settings_store.dart';
@@ -21,7 +22,10 @@ class _VpsTestController extends AppController {
       );
 
   @override
-  Future<int> fetchSubscription(String subId) async => 0;
+  Future<int> fetchSubscription(
+    String subId, {
+    CancellationToken? cancelToken,
+  }) async => 0;
 }
 
 void main() {

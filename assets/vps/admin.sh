@@ -111,7 +111,7 @@ commit_admin() {
         install -m 0640 -g www-data "$txn/$token" "$web/.feed-next"
         mv -Tf "$web/.feed-next" "$web/sub/$token"
         printf 'url = "%s/sub/%s"\n' "$subscription_origin" "$token" |
-            curl --noproxy '*' -fsS --max-time 10 -K - | cmp -s - "$txn/$token"
+            curl -q --noproxy '*' -fsS --max-time 10 -K - | cmp -s - "$txn/$token"
     done < "$txn/added"
     if [[ -s $txn/removed ]]; then
         token=$(<"$txn/removed")

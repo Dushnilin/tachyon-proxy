@@ -189,7 +189,7 @@ read_subscription() {
 
 subscription_health() {
     # Keep the bearer URL out of the child process arguments.
-    printf 'url = "%s"\n' "$1" | curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 -K - \
+    printf 'url = "%s"\n' "$1" | curl -q --noproxy '*' -fsS --connect-timeout 5 --max-time 10 -K - \
       | base64 -d | cmp -s - "$cfg/$2"
 }
 
@@ -252,7 +252,7 @@ cleanup() {
         systemctl disable --now "$renew.timer" "$unit" >/dev/null 2>&1 || true
         for path in "$link" "$site" "/etc/systemd/system/$unit" "/etc/systemd/system/$renew.service" \
           "/etc/systemd/system/$renew.timer" "$cfg/core.json" "$cfg/client-four.uris" "$cfg/client-backup.uris" \
-          "$cfg/subscription.url" "$cfg/subscription-backup.url" "$cfg/.deployment-v1"; do
+          "$cfg/subscription.url" "$cfg/subscription-backup.url" "$cfg/.deployment-v1" "$cfg/.deployment-v1.next"; do
             [[ ! -e $path && ! -L $path ]] || unlink "$path" || true
         done
         if [[ -d $web/sub && -n ${token:-} && -n ${backup_token:-} ]]; then
@@ -562,7 +562,8 @@ done
 {
     printf '%s\n' "$ip"
     if [[ $public_port != 443 ]]; then printf '%s\n' "$public_port"; fi
-} > "$cfg/.deployment-v1"
+} > "$cfg/.deployment-v1.next"
+mv -T -- "$cfg/.deployment-v1.next" "$cfg/.deployment-v1"
 created=0
 note 'Готово: четыре узла, резервный Hysteria2, автозапуск и продление TLS.'
 print_links

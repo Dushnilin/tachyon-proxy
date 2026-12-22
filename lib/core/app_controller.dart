@@ -1980,13 +1980,32 @@ class AppController extends ChangeNotifier {
       if (!existingOnly) await addSubscription(url, vpsBinding: binding);
       return;
     }
-    if (existing.url != url || existing.vpsBinding != binding) {
-      await editSubscription(existing.id, url: url, vpsBinding: binding);
-      if (existing.url != url || existing.updatedAt == 0) return;
+    if (existing.url == url && existing.vpsBinding == binding) {
+      if (!existingOnly) await fetchSubscription(existing.id);
+      return;
     }
-    if (!existingOnly) await fetchSubscription(existing.id);
-  }
 
+    final candidate = existing.copyWith(url: url, vpsBinding: binding);
+    await _update(_settings.copyWith(subscriptions: [
+      for (final sub in _settings.subscriptions)
+        if (sub.id == existing.id) candidate else sub,
+    ]));
+    if (existingOnly && existing.url == url && existing.updatedAt != 0) return;
+
+    var loaded = false;
+    try {
+      loaded = await fetchSubscription(existing.id) > 0;
+    } finally {
+      // Keep the previous link on failure without replacing intervening edits.
+      if (!loaded &&
+          _settings.subscriptions.any((sub) => identical(sub, candidate))) {
+        await _update(_settings.copyWith(subscriptions: [
+          for (final sub in _settings.subscriptions)
+            if (identical(sub, candidate)) existing else sub,
+        ]));
+      }
+    }
+  }
 
   /// Выносит разбор массивных списков узлов в отдельный изолят без захвата `this` (`AppController`).
   static Future<List<Profile>> _parseEngineNodesIsolated(

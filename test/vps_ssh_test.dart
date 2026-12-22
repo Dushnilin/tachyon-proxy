@@ -21,11 +21,13 @@ class _VpsTestController extends AppController {
         lists: ListsRepository(directory: ''),
       );
 
+  int fetchedNodes = 1;
+
   @override
   Future<int> fetchSubscription(
     String subId, {
     CancellationToken? cancelToken,
-  }) async => 0;
+  }) async => fetchedNodes;
 }
 
 void main() {
@@ -129,83 +131,74 @@ void main() {
     },
   );
 
-  test(
-    'admin replies require a roster, validate URLs and distinguish missing usage from zero',
-    () {
-      final list = VpsAdminInfo.parse(VpsAdminAction.list, '8.8.4.4', [
-        'VPS_NAMES Alice,Bob',
+  test('admin replies require a roster, validate URLs and distinguish missing usage from zero', () {
+    final list = VpsAdminInfo.parse(VpsAdminAction.list, '8.8.4.4', [
+      'VPS_NAMES Alice,Bob',
+      'VPS_CORE 0.7.6',
+      'VPS_BYTES 18446744073709551615 22',
+      'VPS_USAGE Alice 0 42',
+      'VPS_USAGE Unknown 7 8',
+    ]);
+    expect(list.guests, ['Alice', 'Bob']);
+    expect(list.usage['Alice']?.received, BigInt.zero);
+    expect(list.usage['Alice']?.sent, BigInt.from(42));
+    expect(list.usage['Bob'], isNull);
+    expect(list.usage['Unknown'], isNull);
+    expect(list.interfaceBytes?.received, BigInt.parse('18446744073709551615'));
+    expect(
+      () => VpsAdminInfo.parse(VpsAdminAction.list, '8.8.4.4', [
         'VPS_CORE 0.7.6',
-        'VPS_BYTES 18446744073709551615 22',
-        'VPS_USAGE Alice 0 42',
-        'VPS_USAGE Unknown 7 8',
-      ]);
-      expect(list.guests, ['Alice', 'Bob']);
-      expect(list.usage['Alice']?.received, BigInt.zero);
-      expect(list.usage['Alice']?.sent, BigInt.from(42));
-      expect(list.usage['Bob'], isNull);
-      expect(list.usage['Unknown'], isNull);
-      expect(
-        list.interfaceBytes?.received,
-        BigInt.parse('18446744073709551615'),
-      );
-      expect(
-        () => VpsAdminInfo.parse(VpsAdminAction.list, '8.8.4.4', [
-          'VPS_CORE 0.7.6',
-        ]),
-        throwsA(isA<VpsFailure>()),
-      );
-      final token = 'a' * 48;
-      expect(
-        VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
-          'VPS_GUEST https://8.8.4.4/sub/$token',
-        ]).guestUrl,
-        'https://8.8.4.4/sub/$token',
-      );
-      expect(
-        () => VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
-          'VPS_GUEST https://1.1.1.1/sub/$token',
-        ]),
-        throwsA(isA<VpsFailure>()),
-      );
-      expect(
-        VpsAdminInfo.parse(VpsAdminAction.update, '8.8.4.4', [
-          'VPS_DONE current',
-        ]).current,
-        isTrue,
-      );
-      expect(
-        () => VpsAdminInfo.parse(VpsAdminAction.revoke, '8.8.4.4', [
-          'VPS_DONE current',
-        ]),
-        throwsA(isA<VpsFailure>()),
-      );
-    },
-  );
+      ]),
+      throwsA(isA<VpsFailure>()),
+    );
+    final token = 'a' * 48;
+    expect(
+      VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
+        'VPS_GUEST https://8.8.4.4/sub/$token',
+      ]).guestUrl,
+      'https://8.8.4.4/sub/$token',
+    );
+    expect(
+      () => VpsAdminInfo.parse(VpsAdminAction.issue, '8.8.4.4', [
+        'VPS_GUEST https://1.1.1.1/sub/$token',
+      ]),
+      throwsA(isA<VpsFailure>()),
+    );
+    expect(
+      VpsAdminInfo.parse(VpsAdminAction.update, '8.8.4.4', [
+        'VPS_DONE current',
+      ]).current,
+      isTrue,
+    );
+    expect(
+      () => VpsAdminInfo.parse(VpsAdminAction.revoke, '8.8.4.4', [
+        'VPS_DONE current',
+      ]),
+      throwsA(isA<VpsFailure>()),
+    );
+  });
 
-  test(
-    'server inventory stores SSH connection fields only and deduplicates entries',
-    () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'tachyon-vps-servers-',
-      );
-      addTearDown(() => directory.delete(recursive: true));
-      final inventory = VpsInventory(directory.path);
-      final first = VpsHost('8.8.4.4', 'root', '22');
-      await inventory.remember(first);
-      await inventory.remember(VpsHost('1.1.1.1', 'user', '2222'));
-      await inventory.remember(first);
-      final restored = await VpsInventory(directory.path).read();
-      expect(restored.map((host) => host.endpoint), [
-        '8.8.4.4:22',
-        '1.1.1.1:2222',
-      ]);
-      final file = File('${directory.path}/vps-servers.json');
-      expect(
-        await file.readAsString(),
-        '[{"address":"8.8.4.4","login":"root","port":22},{"address":"1.1.1.1","login":"user","port":2222}]',
-      );
-    },
-  );
+  test('server inventory stores SSH connection fields only and deduplicates entries', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'tachyon-vps-servers-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final inventory = VpsInventory(directory.path);
+    final first = VpsHost('8.8.4.4', 'root', '22');
+    await inventory.remember(first);
+    await inventory.remember(VpsHost('1.1.1.1', 'user', '2222'));
+    await inventory.remember(first);
+    final restored = await VpsInventory(directory.path).read();
+    expect(restored.map((host) => host.endpoint), [
+      '8.8.4.4:22',
+      '1.1.1.1:2222',
+    ]);
+    final file = File('${directory.path}/vps-servers.json');
+    expect(
+      await file.readAsString(),
+      '[{"address":"8.8.4.4","login":"root","port":22},{"address":"1.1.1.1","login":"user","port":2222}]',
+    );
+  });
 
   testWidgets('Profiles opens VPS setup and validates the address before SSH', (
     tester,
@@ -220,7 +213,7 @@ void main() {
       AppScope(
         controller: controller,
         child: MaterialApp(
-          theme: TachyonTheme.dark(),
+          theme: TachyonTheme.dark().copyWith(platform: TargetPlatform.iOS),
           home: const ProfilesTab(),
         ),
       ),
@@ -286,6 +279,30 @@ void main() {
       expect(imported.vpsBinding, binding);
     },
   );
+
+  test('keeps the previous VPS link when the new feed fails to load', () async {
+    final controller = _VpsTestController();
+    addTearDown(controller.dispose);
+    const binding = '203.0.113.1@SHA256:fixture/primary';
+    const old = 'https://203.0.113.1:8443/sub/old';
+    const next = 'https://203.0.113.1:8443/sub/new';
+    await controller.importVpsSubscription(old, binding: binding);
+    final original = controller.settings.subscriptions.single;
+
+    controller.fetchedNodes = 0;
+    await controller.importVpsSubscription(
+      next,
+      binding: binding,
+      existingOnly: true,
+    );
+    expect(controller.settings.subscriptions.single, same(original));
+
+    controller.fetchedNodes = 1;
+    await controller.importVpsSubscription(next, binding: binding);
+    final recovered = controller.settings.subscriptions.single;
+    expect(recovered.id, original.id);
+    expect(recovered.url, next);
+  });
 
   test(
     'keeps pins scoped by port and requires explicit key replacement',

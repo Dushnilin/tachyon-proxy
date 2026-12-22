@@ -280,15 +280,16 @@ class _ProfilesTabState extends State<ProfilesTab> {
                     title: Text(AppLocale.tr('Билет переноса (QR / URI)', 'Transfer Ticket (QR / URI)')),
                   ),
                 ),
-                PopupMenuItem(
-                  value: 'vps_setup',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.dns_outlined, size: 20),
-                    title: Text(AppLocale.tr('Свой VPS', 'Self-hosted VPS')),
+                if (Theme.of(context).platform == TargetPlatform.iOS)
+                  PopupMenuItem(
+                    value: 'vps_setup',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.dns_outlined, size: 20),
+                      title: Text(AppLocale.tr('Свой VPS', 'Self-hosted VPS')),
+                    ),
                   ),
-                ),
                 PopupMenuItem(
                   value: 'discover_router',
                   child: ListTile(

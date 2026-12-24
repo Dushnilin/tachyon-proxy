@@ -264,6 +264,8 @@ class AppSettings {
     this.rootDnsHijack = true,
     this.rootUdpProxy = true,
     this.rootFallbackToVpn = true,
+    this.customBalancers = const [],
+    this.routingSections = const [],
   });
 
   final List<Profile> profiles;
@@ -396,6 +398,12 @@ class AppSettings {
   /// Автоматический откат (`ebpf` -> `tproxy` -> `vpn`) при недоступности ядра/root.
   final bool rootFallbackToVpn;
 
+  /// Пользовательские балансировщики (объединение серверов и подписок со своими параметрами).
+  final List<CustomBalancer> customBalancers;
+
+  /// Секции маршрутизации с составными условиями (`any` / `all`) и целью выхода.
+  final List<RoutingSection> routingSections;
+
   static bool isFreeSubId(String subId) =>
       subId == 'free-warp' || subId == 'free-shard';
 
@@ -499,6 +507,25 @@ class AppSettings {
   }
 
   Profile? get selectedProfile {
+    if (selectedProfileId.startsWith('bal:')) {
+      final balId = selectedProfileId.substring(4);
+      CustomBalancer? bal;
+      for (final b in customBalancers) {
+        if (b.id == balId) {
+          bal = b;
+          break;
+        }
+      }
+      if (bal != null) {
+        return Profile(
+          id: selectedProfileId,
+          name: bal.name.isNotEmpty ? bal.name : 'Балансировщик',
+          type: 'urltest',
+          server: 'balancer',
+          port: 443,
+        );
+      }
+    }
     if (selectedProfileId.startsWith('auto:')) {
       final subId = selectedProfileId.substring(5);
       SubscriptionEntry? sub;
@@ -575,6 +602,8 @@ class AppSettings {
     bool? rootDnsHijack,
     bool? rootUdpProxy,
     bool? rootFallbackToVpn,
+    List<CustomBalancer>? customBalancers,
+    List<RoutingSection>? routingSections,
   }) {
     return AppSettings(
       profiles: profiles ?? this.profiles,
@@ -625,6 +654,8 @@ class AppSettings {
       rootDnsHijack: rootDnsHijack ?? this.rootDnsHijack,
       rootUdpProxy: rootUdpProxy ?? this.rootUdpProxy,
       rootFallbackToVpn: rootFallbackToVpn ?? this.rootFallbackToVpn,
+      customBalancers: customBalancers ?? this.customBalancers,
+      routingSections: routingSections ?? this.routingSections,
     );
   }
 
@@ -685,6 +716,10 @@ class AppSettings {
         'rootDnsHijack': rootDnsHijack,
         'rootUdpProxy': rootUdpProxy,
         'rootFallbackToVpn': rootFallbackToVpn,
+        if (customBalancers.isNotEmpty)
+          'customBalancers': customBalancers.map((b) => b.toJson()).toList(),
+        if (routingSections.isNotEmpty)
+          'routingSections': routingSections.map((s) => s.toJson()).toList(),
       };
 
   static AppSettings fromJson(Map<String, dynamic> json) {
@@ -787,6 +822,20 @@ class AppSettings {
       rootDnsHijack: (json['rootDnsHijack'] as bool?) ?? true,
       rootUdpProxy: (json['rootUdpProxy'] as bool?) ?? true,
       rootFallbackToVpn: (json['rootFallbackToVpn'] as bool?) ?? true,
+      customBalancers: ((json['customBalancers'] as List?) ??
+              (json['balancers'] as List?) ??
+              const [])
+          .whereType<Map>()
+          .map((m) => CustomBalancer.fromJson(Map<String, dynamic>.from(m)))
+          .where((b) => b.id.isNotEmpty)
+          .toList(growable: false),
+      routingSections: ((json['routingSections'] as List?) ??
+              (json['sections'] as List?) ??
+              const [])
+          .whereType<Map>()
+          .map((m) => RoutingSection.fromJson(Map<String, dynamic>.from(m)))
+          .where((s) => s.id.isNotEmpty)
+          .toList(growable: false),
     );
   }
 }

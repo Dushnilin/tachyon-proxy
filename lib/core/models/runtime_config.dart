@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'routing_studio_models.dart';
+
+export 'routing_studio_models.dart';
+
 /// Проверяет, является ли сервер заглушкой/нерабочим плейсхолдером
 /// (`.invalid`, `invalid`, `0.0.0.0`, `::`, пустой хост, нулевой/фиктивный порт).
 bool isDummyOrStubServer(
@@ -3521,7 +3525,12 @@ class RuntimeConfig {
     this.directOnConstrained = false,
     this.enableLocalDns = false,
     this.localDnsPort = 1053,
+    this.customBalancers = const [],
+    this.routingSections = const [],
   });
+
+  final List<CustomBalancer> customBalancers;
+  final List<RoutingSection> routingSections;
 
   final Profile profile;
   final RoutingMode routingMode;
@@ -3654,6 +3663,96 @@ class RuntimeConfig {
 
   /// Тег локального системного резолвера (DNS сети / оператора через ОС).
   static const localDnsTag = 'dns-local';
+
+  /// Возвращает упорядоченный список профилей-кандидатов для пользовательского балансировщика.
+  static List<Profile> resolveBalancerCandidates(
+    CustomBalancer bal,
+    List<Profile> extraProfiles, {
+    String activeNetworkType = '',
+    List<SubscriptionEntry> subscriptions = const [],
+  }) {
+    final seen = <String>{};
+    final basePool = <Profile>[];
+    final byId = <String, Profile>{
+      for (final p in extraProfiles)
+        if (p.id.isNotEmpty) p.id: p,
+    };
+
+    for (final pid in bal.profileIds) {
+      final p = byId[pid];
+      if (p != null &&
+          (p.server.isNotEmpty || p.isSubscriptionBalancer) &&
+          p.type != 'urltest' &&
+          p.type != 'direct' &&
+          seen.add(p.id)) {
+        basePool.add(p);
+      }
+    }
+
+    if (bal.subscriptionIds.isNotEmpty) {
+      final includeStandalone = bal.subscriptionIds.contains('__standalone__');
+      final subSet = bal.subscriptionIds.toSet();
+      final subById = <String, SubscriptionEntry>{
+        for (final s in subscriptions)
+          if (s.id.isNotEmpty) s.id: s,
+      };
+      for (final p in extraProfiles) {
+        if (p.server.isEmpty || p.type == 'urltest' || p.type == 'direct') {
+          continue;
+        }
+        final matchesStandalone = includeStandalone && p.subscriptionId.isEmpty;
+        final matchesSub = subSet.contains(p.subscriptionId);
+        var matchesGroup = false;
+        if (!matchesSub && !matchesStandalone) {
+          for (final sid in subSet) {
+            final grp = subById[sid];
+            if (grp != null && grp.isCombinedGroup && grp.containsProfile(p)) {
+              matchesGroup = true;
+              break;
+            }
+          }
+        }
+        if ((matchesStandalone || matchesSub || matchesGroup) && seen.add(p.id)) {
+          basePool.add(p);
+        }
+      }
+    }
+
+    if (basePool.isEmpty) return const <Profile>[];
+
+    final inc = bal.includeRegex.trim();
+    final exc = bal.excludeRegex.trim();
+    final hasFilters = bal.excludedCountries.isNotEmpty ||
+        bal.excludedProtocols.isNotEmpty ||
+        inc.isNotEmpty ||
+        exc.isNotEmpty;
+    final filteredPool = hasFilters
+        ? basePool
+            .where(
+              (p) => BalancerSettings.matchesFilter(
+                p,
+                excludedProtocols: bal.excludedProtocols,
+                excludedCountries: bal.excludedCountries,
+                includeRegexes: inc.isNotEmpty ? [inc] : const [],
+                excludeRegexes: exc.isNotEmpty ? [exc] : const [],
+              ),
+            )
+            .toList(growable: false)
+        : basePool;
+    final effectiveBase = filteredPool.isNotEmpty ? filteredPool : basePool;
+
+    final net = activeNetworkType.trim().toLowerCase();
+    if (net != 'wifi' && net != 'cellular') {
+      return effectiveBase.take(256).toList(growable: false);
+    }
+    final netFiltered = effectiveBase
+        .where((p) => p.networkScope == 'all' || p.networkScope == net)
+        .take(256)
+        .toList(growable: false);
+    return netFiltered.isNotEmpty
+        ? netFiltered
+        : effectiveBase.take(256).toList(growable: false);
+  }
 
   /// Возвращает упорядоченный список профилей-кандидатов для активного балансировщика (`auto-srv-0`, `auto-srv-1`, ...).
   static List<Profile> resolveAutoCandidates(
@@ -3838,17 +3937,34 @@ class RuntimeConfig {
       for (final s in effectiveAllSubs)
         if (s.id.isNotEmpty) s.id: s,
     };
+    final activeCustomBalancer = profile.id.startsWith('bal:')
+        ? customBalancers
+            .where((b) => b.id == profile.id.substring(4))
+            .firstOrNull
+        : null;
     final isAutoGroup = routingMode != RoutingMode.desync &&
-        (profile.type == 'urltest' || profile.id.startsWith('auto:'));
+        (profile.type == 'urltest' ||
+            profile.id.startsWith('auto:') ||
+            activeCustomBalancer != null);
     final autoCandidates = isAutoGroup
-        ? resolveAutoCandidates(
-            profile,
-            extraProfiles,
-            activeNetworkType: activeNetworkType,
-            subscriptions: effectiveAllSubs,
-            balancer: balancer,
-          )
+        ? (activeCustomBalancer != null
+            ? resolveBalancerCandidates(
+                activeCustomBalancer,
+                extraProfiles,
+                activeNetworkType: activeNetworkType,
+                subscriptions: effectiveAllSubs,
+              )
+            : resolveAutoCandidates(
+                profile,
+                extraProfiles,
+                activeNetworkType: activeNetworkType,
+                subscriptions: effectiveAllSubs,
+                balancer: balancer,
+              ))
         : const <Profile>[];
+    final effectivePrimaryBalancer = activeCustomBalancer != null
+        ? activeCustomBalancer.toBalancerSettings(balancer)
+        : balancer;
 
     final hasStatic = routingMode != RoutingMode.desync &&
         !isAutoGroup &&
@@ -3946,8 +4062,61 @@ class RuntimeConfig {
       }
     }
 
-    String resolveOutbound(String raw) {
+    String resolveOutbound(
+      String raw, {
+      Set<String> visitingBalancers = const {},
+    }) {
       final target = raw.isEmpty ? 'proxy' : raw;
+      if (target.startsWith('bal:')) {
+        final balId = target.substring('bal:'.length).trim();
+        if (balId.isEmpty || visitingBalancers.contains(balId)) {
+          return hasProxy ? 'proxy' : 'direct';
+        }
+        final bal = customBalancers
+            .where((b) => b.id == balId && b.enabled)
+            .firstOrNull;
+        if (bal == null) {
+          return hasProxy ? 'proxy' : 'direct';
+        }
+        final balTag = 'bal-$balId';
+        if (dedicatedOutbounds.containsKey(balTag)) {
+          return balTag;
+        }
+        final nextVisiting = <String>{...visitingBalancers, balId};
+        final cands = resolveBalancerCandidates(
+          bal,
+          extraProfiles,
+          activeNetworkType: activeNetworkType,
+          subscriptions: effectiveAllSubs,
+        );
+        final memberTags = <String>[];
+        for (final cand in cands) {
+          final mTag = 'srv-${cand.id}';
+          registerDedicatedProfile(cand, mTag);
+          if (!memberTags.contains(mTag)) memberTags.add(mTag);
+        }
+        String? fbTag;
+        if (bal.fallbackTarget.trim().isNotEmpty) {
+          fbTag = resolveOutbound(
+            bal.fallbackTarget.trim(),
+            visitingBalancers: nextVisiting,
+          );
+        }
+        if (memberTags.isEmpty) {
+          return fbTag ?? (hasProxy ? 'proxy' : 'direct');
+        }
+        final normMode = bal.mode.trim().toLowerCase();
+        if (fbTag != null &&
+            fbTag != balTag &&
+            !memberTags.contains(fbTag) &&
+            (normMode == 'priority' || normMode == 'failover')) {
+          memberTags.add(fbTag);
+        }
+        dedicatedOutbounds[balTag] = bal
+            .toBalancerSettings(balancer)
+            .toUrltestOutbound(tag: balTag, outbounds: memberTags);
+        return balTag;
+      }
       if (target.startsWith('profile:')) {
         final profId = target.substring('profile:'.length);
         for (final p in extraProfiles) {
@@ -4147,6 +4316,209 @@ class RuntimeConfig {
       });
     }
 
+    final ruleSetDefs = <String, Map<String, dynamic>>{};
+
+    // Секции маршрутизации с составными условиями (выполняются до общих пользовательских правил).
+    for (final section in routingSections) {
+      if (!section.enabled || section.conditions.isEmpty) continue;
+      final isCustomDesync = section.target == 'desync' &&
+          section.desyncPreset.trim().isNotEmpty;
+      final String outboundTag;
+      if (isCustomDesync) {
+        final dTag = 'desync-sec-${section.id}';
+        final fakeSni = desync.customSni.trim();
+        dedicatedOutbounds.putIfAbsent(dTag, () => {
+              'type': 'desync',
+              'tag': dTag,
+              'preset': section.desyncPreset.trim(),
+              'fooling': desync.fooling,
+              'auto_tune': desync.autoTune,
+              'quic_desync': desync.quicDesync,
+              if (desync.tlsrecFirst) 'tlsrec_first': true,
+              if (desync.fakeTtl > 0) 'fake_ttl': desync.fakeTtl,
+              if (desync.quicMode != 'auto') 'quic_mode': desync.quicMode,
+              if (fakeSni.isNotEmpty) 'fake_sni': fakeSni,
+            });
+        outboundTag = dTag;
+      } else {
+        outboundTag = resolveOutbound(section.target);
+      }
+
+      final useDirectDns = (outboundTag == 'direct' ||
+              outboundTag.startsWith('desync')) &&
+          !effectiveFakeIp;
+
+      final compiledParts = <({Map<String, dynamic> match, bool invert, bool hasDnsField})>[];
+      for (final cond in section.conditions) {
+        final val = cond.value.trim();
+        if (val.isEmpty) continue;
+        final parts = val
+            .split(',')
+            .map((v) => v.trim())
+            .where((v) => v.isNotEmpty)
+            .toList(growable: false);
+        if (parts.isEmpty) continue;
+
+        Map<String, dynamic>? match;
+        var hasDnsField = false;
+        switch (cond.type) {
+          case 'rule_set':
+            final tags = <String>[];
+            for (final id in parts) {
+              RuleSetEntry? entry;
+              for (final rs in ruleSets) {
+                if (rs.id == id) {
+                  entry = rs;
+                  break;
+                }
+              }
+              if (entry != null && entry.path.isNotEmpty) {
+                ruleSetDefs.putIfAbsent(id, () => {
+                      'type': 'local',
+                      'tag': id,
+                      'format': 'trs',
+                      'path': entry!.path,
+                    });
+                tags.add(id);
+              }
+            }
+            if (tags.isNotEmpty) {
+              match = {'rule_set': tags};
+              hasDnsField = true;
+            }
+          case 'domain_suffix':
+          case 'domain':
+          case 'domain_keyword':
+            match = {cond.type: parts};
+            hasDnsField = true;
+          case 'ip_cidr':
+            match = {'ip_cidr': parts};
+          case 'port':
+            final ports = <int>[];
+            final ranges = <String>[];
+            for (final rawPort in parts) {
+              if (rawPort.contains(':') || rawPort.contains('-')) {
+                ranges.add(rawPort.replaceAll('-', ':'));
+              } else {
+                final parsed = int.tryParse(rawPort);
+                if (parsed != null && parsed >= 1 && parsed <= 65535) {
+                  ports.add(parsed);
+                }
+              }
+            }
+            final portMatch = <String, dynamic>{
+              if (ports.isNotEmpty) 'port': ports,
+              if (ranges.isNotEmpty) 'port_range': ranges,
+            };
+            if (portMatch.isNotEmpty) match = portMatch;
+          case 'network':
+            final nets = parts
+                .map((e) => e.toLowerCase())
+                .where((e) => e == 'tcp' || e == 'udp')
+                .toList(growable: false);
+            if (nets.isNotEmpty) match = {'network': nets};
+          case 'package_name':
+          case 'package_name_regex':
+          case 'wifi_ssid':
+            match = {cond.type: parts};
+          case 'wifi_bssid':
+          case 'network_type':
+            match = {
+              cond.type: parts.map((e) => e.toLowerCase()).toList(growable: false),
+            };
+          case 'network_is_expensive':
+          case 'network_is_constrained':
+            final norm = val.toLowerCase();
+            final flag = norm != 'false' && norm != '0' && norm != 'no';
+            match = {cond.type: flag};
+          case 'clash_mode':
+            final slug = val.toLowerCase().replaceAll(RegExp(r'[^a-z0-9_-]'), '');
+            if (slug.isNotEmpty && slug.length <= 32) {
+              match = {'clash_mode': slug};
+            }
+        }
+        if (match != null && match.isNotEmpty) {
+          compiledParts.add((
+            match: match,
+            invert: cond.invert,
+            hasDnsField: hasDnsField,
+          ));
+        }
+      }
+
+      if (compiledParts.isEmpty) continue;
+
+      if (section.matchMode == 'all') {
+        final hasMixedInvert = compiledParts.any((p) => p.invert) &&
+            compiledParts.any((p) => !p.invert);
+        if (hasMixedInvert) {
+          final logicalSubs = <Map<String, dynamic>>[
+            for (final p in compiledParts)
+              {
+                ...p.match,
+                if (p.invert) 'invert': true,
+              },
+          ];
+          routeRules.add({
+            'type': 'logical',
+            'mode': 'and',
+            'rules': logicalSubs,
+            'action': 'route',
+            'outbound': outboundTag,
+          });
+        } else {
+          final merged = <String, dynamic>{};
+          for (final p in compiledParts) {
+            p.match.forEach((k, v) {
+              if (v is List && merged[k] is List) {
+                final existing = merged[k] as List;
+                for (final item in v) {
+                  if (!existing.contains(item)) existing.add(item);
+                }
+              } else if (v is List) {
+                merged[k] = List<dynamic>.from(v);
+              } else {
+                merged[k] = v;
+              }
+            });
+          }
+          if (compiledParts.every((p) => p.invert)) {
+            merged['invert'] = true;
+          }
+          merged['action'] = 'route';
+          merged['outbound'] = outboundTag;
+          routeRules.add(merged);
+        }
+        if (useDirectDns) {
+          for (final p in compiledParts) {
+            if (p.hasDnsField && !p.invert) {
+              dnsRules.add({
+                ...p.match,
+                'action': 'route',
+                'server': directTag,
+              });
+            }
+          }
+        }
+      } else {
+        for (final p in compiledParts) {
+          if (useDirectDns && p.hasDnsField && !p.invert) {
+            dnsRules.add({
+              ...p.match,
+              'action': 'route',
+              'server': directTag,
+            });
+          }
+          routeRules.add({
+            ...p.match,
+            if (p.invert) 'invert': true,
+            'action': 'route',
+            'outbound': outboundTag,
+          });
+        }
+      }
+    }
+
     // Пользовательские правила (Custom Rules) имеют высокий приоритет.
     for (final rule in customRules) {
       if (!rule.enabled || rule.value.trim().isEmpty) continue;
@@ -4262,8 +4634,6 @@ class RuntimeConfig {
         });
       }
     }
-
-    final ruleSetDefs = <String, Map<String, dynamic>>{};
 
     if (adBlockEnabled) {
       final adSetTags = <String>[];
@@ -4669,7 +5039,7 @@ class RuntimeConfig {
 
     final outbounds = <Map<String, dynamic>>[
       if (autoMemberTags.isNotEmpty) ...[
-        balancer.toUrltestOutbound(
+        effectivePrimaryBalancer.toUrltestOutbound(
           tag: 'proxy',
           outbounds: autoMemberTags,
           urlOverride: profile.isSubscriptionBalancer &&
@@ -4678,10 +5048,13 @@ class RuntimeConfig {
               : null,
         ),
         for (final svcId in activeMultiServiceIds)
-          balancer.toUrltestOutbound(
+          effectivePrimaryBalancer.toUrltestOutbound(
             tag: 'urltest-svc-$svcId',
             outbounds: autoMemberTags,
-            urlOverride: BalancerSettings.probeUrlForService(svcId, balancer.url),
+            urlOverride: BalancerSettings.probeUrlForService(
+              svcId,
+              effectivePrimaryBalancer.url,
+            ),
           ),
         ...autoMemberOutbounds,
       ],
@@ -4728,7 +5101,10 @@ class RuntimeConfig {
     final hasDesyncRules = routeRules.any((r) => r['outbound'] == 'desync');
     final needDesync = routingMode == RoutingMode.desync ||
         desync.enabled ||
-        hasDesyncRules;
+        hasDesyncRules ||
+        routingSections.any(
+          (s) => s.enabled && s.target == 'desync' && s.desyncPreset.isEmpty,
+        );
     if (needDesync) {
       final insertIdx =
           outbounds.isNotEmpty && outbounds.first['tag'] == 'proxy' ? 1 : 0;

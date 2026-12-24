@@ -221,7 +221,7 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.2.9';
+  static const String appVersion = '0.3.0';
 
   /// Возвращает `true`, если строка является поддерживаемой зашифрованной ссылкой подписки.
   static bool isEncryptedSubscriptionLink(String raw) {
@@ -561,6 +561,7 @@ class AppController extends ChangeNotifier {
         subscriptions: _settings.subscriptions,
       );
       final selectedExists = _settings.selectedProfileId.startsWith('auto:') ||
+          _settings.selectedProfileId.startsWith('bal:') ||
           deduped.any((p) => p.id == _settings.selectedProfileId);
       final nonWarpFirst = deduped
           .where((p) => p.subscriptionId != 'free-warp')
@@ -2760,6 +2761,7 @@ class AppController extends ChangeNotifier {
       final otherProfiles = _settings.profiles.where((p) => p.subscriptionId != subId).toList();
       final updatedProfiles = [...otherProfiles, ...scopedFresh];
       final keepSelected = _settings.selectedProfileId.startsWith('auto:') ||
+          _settings.selectedProfileId.startsWith('bal:') ||
           updatedProfiles.any((p) => p.id == _settings.selectedProfileId);
       final newSelected = keepSelected
           ? _settings.selectedProfileId
@@ -3533,7 +3535,8 @@ class AppController extends ChangeNotifier {
         _settings.desync.enabled ||
         _settings.serviceRoutes.values.contains('desync') ||
         _settings.appRoutes.values.contains('desync') ||
-        _settings.customRules.any((r) => r.enabled && r.action == 'desync');
+        _settings.customRules.any((r) => r.enabled && r.action == 'desync') ||
+        _settings.routingSections.any((s) => s.enabled && s.target == 'desync');
     if (!hasProfile && !hasSubs && !hasDesync) return null;
     return RuntimeConfig(
       profile: profile ?? const Profile(id: '', name: '', type: 'direct', server: '', port: 0),
@@ -3562,12 +3565,18 @@ class AppController extends ChangeNotifier {
       trustedWifiDirectRule: _settings.trustedWifiDirectRule,
       directOnExpensive: _settings.directOnExpensive,
       directOnConstrained: _settings.directOnConstrained,
+      customBalancers: _settings.customBalancers,
+      routingSections: _settings.routingSections,
     );
   }
 
   bool _isValidSelectableProfileId(String id) {
     if (id.isEmpty) return false;
     if (id == 'auto:all') return _settings.visibleProfiles.isNotEmpty;
+    if (id.startsWith('bal:')) {
+      final balId = id.substring(4);
+      return _settings.customBalancers.any((b) => b.id == balId && b.enabled);
+    }
     if (id.startsWith('auto:')) {
       final subId = id.substring(5);
       return _settings.visibleSubscriptions.any((s) => s.id == subId);
@@ -3916,6 +3925,7 @@ class AppController extends ChangeNotifier {
       if (_settings.balancer.multiServiceEnabled) {
         if (_tunnel.status.isActive &&
             (_settings.selectedProfileId.startsWith('auto:') ||
+                _settings.selectedProfileId.startsWith('bal:') ||
                 selectedProfile?.type == 'urltest')) {
           changedMulti = await _syncMultiServiceFromClashApi();
         } else {
@@ -4262,6 +4272,7 @@ class AppController extends ChangeNotifier {
       final isAutoActive = _tunnel.status.isActive &&
           _settings.balancer.multiServiceEnabled &&
           (_settings.selectedProfileId.startsWith('auto:') ||
+              _settings.selectedProfileId.startsWith('bal:') ||
               selectedProfile?.type == 'urltest');
       if (isAutoActive) {
         final client = HttpClient()
@@ -5107,6 +5118,177 @@ class AppController extends ChangeNotifier {
       ));
     }
     return removed;
+  }
+
+  /// Возвращает профили, входящие в пул пользовательского балансировщика.
+  List<Profile> effectiveProfilesForBalancer(CustomBalancer bal) {
+    return RuntimeConfig.resolveBalancerCandidates(
+      bal,
+      _settings.visibleProfiles,
+      activeNetworkType: _lastNetType,
+      subscriptions: _settings.visibleSubscriptions,
+    );
+  }
+
+  bool _isBalancerInUse(String id) {
+    final target = 'bal:$id';
+    return _settings.selectedProfileId == target ||
+        _settings.serviceRoutes.values.contains(target) ||
+        _settings.appRoutes.values.contains(target) ||
+        _settings.customRules.any((r) => r.enabled && r.action == target) ||
+        _settings.routingSections.any((s) => s.enabled && s.target == target) ||
+        _settings.ruleSets.any((r) => r.enabled && r.action == target);
+  }
+
+  /// Создаёт или обновляет пользовательский балансировщик.
+  Future<CustomBalancer> saveCustomBalancer(CustomBalancer balancer) async {
+    final cleanId = balancer.id.trim().isNotEmpty
+        ? balancer.id.trim()
+        : 'b${_now().microsecondsSinceEpoch}';
+    final normalized = balancer.copyWith(
+      id: cleanId,
+      name: balancer.name.trim().isEmpty ? 'Балансировщик' : balancer.name.trim(),
+    );
+    final idx = _settings.customBalancers.indexWhere((b) => b.id == cleanId);
+    final next = idx >= 0
+        ? [
+            for (var i = 0; i < _settings.customBalancers.length; i++)
+              if (i == idx) normalized else _settings.customBalancers[i],
+          ]
+        : [..._settings.customBalancers, normalized];
+    await _update(_settings.copyWith(customBalancers: next));
+    if (_tunnel.status.isActive && _isBalancerInUse(cleanId)) {
+      await _restartActiveTunnel();
+    }
+    return normalized;
+  }
+
+  /// Переключает активность пользовательского балансировщика.
+  Future<void> toggleCustomBalancer(String id, bool enabled) async {
+    final next = _settings.customBalancers
+        .map((b) => b.id == id ? b.copyWith(enabled: enabled) : b)
+        .toList(growable: false);
+    final nextSelected =
+        (!enabled && _settings.selectedProfileId == 'bal:$id')
+            ? (_settings.visibleProfiles.isNotEmpty
+                ? _settings.visibleProfiles.first.id
+                : '')
+            : _settings.selectedProfileId;
+    await _update(
+      _settings.copyWith(
+        customBalancers: next,
+        selectedProfileId: nextSelected,
+      ),
+    );
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  /// Удаляет пользовательский балансировщик и очищает все ссылки `bal:<id>`.
+  Future<void> removeCustomBalancer(String id) async {
+    final target = 'bal:$id';
+    final wasInUse = _isBalancerInUse(id);
+    final nextBalancers = _settings.customBalancers
+        .where((b) => b.id != id)
+        .map((b) => b.fallbackTarget == target ? b.copyWith(fallbackTarget: '') : b)
+        .toList(growable: false);
+    final nextSelected = _settings.selectedProfileId == target
+        ? (_settings.visibleProfiles.isNotEmpty
+            ? _settings.visibleProfiles.first.id
+            : '')
+        : _settings.selectedProfileId;
+    final nextServiceRoutes = Map<String, String>.from(_settings.serviceRoutes)
+      ..removeWhere((_, v) => v == target);
+    final nextAppRoutes = Map<String, String>.from(_settings.appRoutes)
+      ..removeWhere((_, v) => v == target);
+    final nextCustomRules = _settings.customRules
+        .map((r) => r.action == target ? r.copyWith(action: 'proxy') : r)
+        .toList(growable: false);
+    final nextSections = _settings.routingSections
+        .map((s) => s.target == target ? s.copyWith(target: 'proxy') : s)
+        .toList(growable: false);
+    final nextRuleSets = _settings.ruleSets
+        .map((r) => r.action == target ? r.copyWith(action: 'proxy') : r)
+        .toList(growable: false);
+
+    await _update(
+      _settings.copyWith(
+        customBalancers: nextBalancers,
+        selectedProfileId: nextSelected,
+        serviceRoutes: nextServiceRoutes,
+        appRoutes: nextAppRoutes,
+        customRules: nextCustomRules,
+        routingSections: nextSections,
+        ruleSets: nextRuleSets,
+      ),
+    );
+    if (_tunnel.status.isActive && wasInUse) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  /// Создаёт или обновляет секцию маршрутизации с составными условиями.
+  Future<RoutingSection> saveRoutingSection(RoutingSection section) async {
+    final cleanId = section.id.trim().isNotEmpty
+        ? section.id.trim()
+        : 'sec${_now().microsecondsSinceEpoch}';
+    final normalized = section.copyWith(
+      id: cleanId,
+      name: section.name.trim().isEmpty ? 'Секция' : section.name.trim(),
+    );
+    final idx = _settings.routingSections.indexWhere((s) => s.id == cleanId);
+    final next = idx >= 0
+        ? [
+            for (var i = 0; i < _settings.routingSections.length; i++)
+              if (i == idx) normalized else _settings.routingSections[i],
+          ]
+        : [..._settings.routingSections, normalized];
+    await _update(_settings.copyWith(routingSections: next));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+    return normalized;
+  }
+
+  /// Удаляет секцию маршрутизации.
+  Future<void> removeRoutingSection(String id) async {
+    final next = _settings.routingSections
+        .where((s) => s.id != id)
+        .toList(growable: false);
+    await _update(_settings.copyWith(routingSections: next));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  /// Переключает активность секции маршрутизации.
+  Future<void> toggleRoutingSection(String id, bool enabled) async {
+    final next = _settings.routingSections
+        .map((s) => s.id == id ? s.copyWith(enabled: enabled) : s)
+        .toList(growable: false);
+    await _update(_settings.copyWith(routingSections: next));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
+  }
+
+  /// Меняет порядок приоритета секций маршрутизации.
+  Future<void> reorderRoutingSection(int oldIndex, int newIndex) async {
+    final list = [..._settings.routingSections];
+    if (oldIndex < 0 ||
+        oldIndex >= list.length ||
+        newIndex < 0 ||
+        newIndex >= list.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    final moved = list.removeAt(oldIndex);
+    list.insert(newIndex, moved);
+    await _update(_settings.copyWith(routingSections: list));
+    if (_tunnel.status.isActive) {
+      await _restartActiveTunnel();
+    }
   }
 
   /// Добавляет или обновляет пользовательское правило маршрутизации.
@@ -8437,6 +8619,7 @@ class AppController extends ChangeNotifier {
     ];
 
     final keepSelected = _settings.selectedProfileId.startsWith('auto:') ||
+        _settings.selectedProfileId.startsWith('bal:') ||
         updatedProfiles.any((p) => p.id == _settings.selectedProfileId);
     final nextSelected = keepSelected ? _settings.selectedProfileId : scopedFresh.first.id;
 

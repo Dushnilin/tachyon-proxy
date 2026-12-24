@@ -8,7 +8,9 @@ import '../../core/app_controller.dart';
 import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
 import '../diagnostics/strategy_inspector_screen.dart';
+import '../profiles/custom_balancer_sheet.dart' show showCustomBalancerDialog;
 import '../profiles/profiles_tab.dart' show showCombinedGroupDialog;
+import 'routing_sections_view.dart';
 
 /// Экран правил: режим маршрутизации, свои правила и списки из каталога.
 class RulesTab extends StatefulWidget {
@@ -212,6 +214,8 @@ class _RulesTabState extends State<RulesTab> {
                       const SizedBox(height: Space.md),
                       _DetourChainCard(controller: controller),
                     ],
+                    const SizedBox(height: Space.xl),
+                    RoutingSectionsSection(controller: controller),
                     const SizedBox(height: Space.xl),
                     SectionLabel(
                       'Пользовательские правила',
@@ -902,6 +906,7 @@ class _CustomRulesSection extends StatelessWidget {
                     title: r.value,
                     currentAction: r.action,
                     onCreateGroup: () => showCombinedGroupDialog(context, controller),
+                    onCreateBalancer: () => showCustomBalancerDialog(context, controller),
                     onSelected: (next) => controller.setCustomRuleAction(r.id, next),
                   ),
                   child: Container(
@@ -1014,6 +1019,8 @@ class _ServiceRoutesSection extends StatelessWidget {
                               currentAction: currentRoute,
                               onCreateGroup: () =>
                                   showCombinedGroupDialog(context, controller),
+                              onCreateBalancer: () =>
+                                  showCustomBalancerDialog(context, controller),
                               onSelected: (next) =>
                                   controller.setServiceRoute(service.id, next),
                             ),
@@ -1915,6 +1922,7 @@ class _RuleSetTargetChip extends StatelessWidget {
         title: shortTitle,
         currentAction: current,
         onCreateGroup: () => showCombinedGroupDialog(context, controller),
+        onCreateBalancer: () => showCustomBalancerDialog(context, controller),
         onSelected: (next) => controller.setRuleSetAction(set.id, next),
       ),
       child: Container(

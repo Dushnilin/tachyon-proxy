@@ -5,9 +5,20 @@ import '../../core/models/runtime_config.dart';
 import '../theme/tokens.dart';
 import 'morphe.dart';
 
-/// Возвращает читаемое название выбранной группы, подписки или конкретного сервера
-/// для значений формата `sub:<id>` и `profile:<id>`. Для базовых действий возвращает `null`.
+/// Возвращает читаемое название выбранного балансировщика, группы, подписки
+/// или конкретного сервера для значений `bal:<id>`, `sub:<id>` и `profile:<id>`.
+/// Для базовых действий возвращает `null`.
 String? resolveRouteTargetLabel(AppController controller, String action) {
+  if (action.startsWith('bal:')) {
+    final balId = action.substring('bal:'.length).trim();
+    final bal = controller.settings.customBalancers
+        .where((b) => b.id == balId)
+        .firstOrNull;
+    if (bal != null) {
+      return bal.name.isNotEmpty ? bal.name : 'Балансировщик';
+    }
+    return 'Балансировщик';
+  }
   if (action.startsWith('sub:')) {
     final subId = action.substring('sub:'.length).trim();
     final sub = controller.settings.subscriptions
@@ -55,7 +66,9 @@ Future<void> showRouteTargetPickerSheet(
   required String currentAction,
   required ValueChanged<String> onSelected,
   bool allowClear = false,
+  String? excludeBalancerId,
   Future<SubscriptionEntry?> Function()? onCreateGroup,
+  Future<CustomBalancer?> Function()? onCreateBalancer,
 }) async {
   var searchQuery = '';
 
@@ -66,6 +79,9 @@ Future<void> showRouteTargetPickerSheet(
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setStateSheet) {
         final tokens = ctx.tokens;
+        final customBalancers = controller.settings.customBalancers
+            .where((b) => b.enabled && b.id != excludeBalancerId)
+            .toList(growable: false);
         final subs = controller.settings.visibleSubscriptions;
         final groups = subs.where((s) => s.isCombinedGroup).toList(growable: false);
         final regularSubs =
@@ -173,6 +189,82 @@ Future<void> showRouteTargetPickerSheet(
                     onSelected('block');
                   },
                 ),
+                if (customBalancers.isNotEmpty || onCreateBalancer != null) ...[
+                  const Hairline(),
+                  Padding(
+                    padding: const EdgeInsets.only(top: Space.sm, bottom: Space.xs),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Балансировщики',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: tokens.muted,
+                            ),
+                          ),
+                        ),
+                        if (onCreateBalancer != null)
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                            ),
+                            onPressed: () async {
+                              final created = await onCreateBalancer();
+                              if (created != null && ctx.mounted) {
+                                Navigator.pop(ctx);
+                                onSelected('bal:${created.id}');
+                              } else if (ctx.mounted) {
+                                setStateSheet(() {});
+                              }
+                            },
+                            icon: const Icon(Icons.add_rounded, size: 16),
+                            label: const Text(
+                              'Создать',
+                              style: TextStyle(fontSize: 11.5),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  for (final bal in customBalancers)
+                    Builder(
+                      builder: (_) {
+                        final targetVal = 'bal:${bal.id}';
+                        final count =
+                            controller.effectiveProfilesForBalancer(bal).length;
+                        final modeLabel =
+                            BalancerSettings.optionFor(bal.mode).shortLabel;
+                        return ListTile(
+                          dense: true,
+                          leading: Icon(
+                            currentAction == targetVal
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_off,
+                            color: currentAction == targetVal
+                                ? tokens.accent
+                                : null,
+                          ),
+                          title: Text(
+                            bal.name.isNotEmpty ? bal.name : 'Балансировщик',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text('$count серв. · $modeLabel · ${bal.interval}'),
+                          selected: currentAction == targetVal,
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            onSelected(targetVal);
+                          },
+                        );
+                      },
+                    ),
+                ],
                 if (groups.isNotEmpty || onCreateGroup != null) ...[
                   const Hairline(),
                   Padding(

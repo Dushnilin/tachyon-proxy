@@ -14,6 +14,7 @@ import '../../core/services/core_bridge.dart';
 import '../../core/services/device_enrollment_service.dart';
 import '../../core/services/link_parser.dart';
 import '../../core/services/privacy_mask.dart';
+import 'custom_balancer_sheet.dart';
 import 'tv_receive_dialog.dart';
 
 /// Экран профилей: список серверов и импорт подписки.
@@ -418,6 +419,8 @@ class _ProfilesTabState extends State<ProfilesTab> {
                   onSelect: () => controller.selectProfile('auto:all'),
                   onConfigure: () => showBalancerSettingsSheet(context, controller),
                 ),
+                const SizedBox(height: Space.sm),
+                CustomBalancersSection(controller: controller),
                 if (controller.settings.balancer.multiServiceEnabled) ...[
                   const SizedBox(height: Space.sm),
                   MultiServiceBalancerCard(controller: controller),

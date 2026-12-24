@@ -67,6 +67,25 @@ void main() {
       isNull,
     );
     expect(sanitizeDialerFragment(true), isTrue);
+
+    expect(
+      sanitizeDialerFragment({
+        'packets': 'tls_hello',
+        'lengths': '10-20',
+        'delays': '1m-500ms',
+        'max_split': 0,
+      }),
+      {
+        'packets': 'tlshello',
+        'lengths': '10-20',
+        'delays': '500ms-60000',
+      },
+    );
+    expect(sanitizeDialerFragment({'max_split': '0'}), isNull);
+    expect(sanitizeDialerFragment({'max_split': '0-0'}), isNull);
+    expect(sanitizeDialerFragment({'maxSplit': 0}), isNull);
+    expect(sanitizeDialerFragment({'max_split': '0-4'}), {'max_split': '1-4'});
+    expect(sanitizeDialerFragment({'max_split': 4}), {'max_split': 4});
   });
 
   test('Profile.fromJson fixes persisted inverted fragment ranges', () {

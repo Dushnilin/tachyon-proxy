@@ -5704,7 +5704,11 @@ String? _sanitizeFragmentIntRange(Object? val, {required int minVal}) {
     'h' => 3600000.0,
     _ => 1.0,
   };
-  return (ms: value * factor, clean: '$numStr$unit');
+  final ms = value * factor;
+  final clean = (unit.isEmpty || unit == 'ms' || unit == 's')
+      ? '$numStr$unit'
+      : '${ms.round()}';
+  return (ms: ms, clean: clean);
 }
 
 String? _sanitizeFragmentDelayRange(Object? val) {
@@ -5774,7 +5778,7 @@ Object? sanitizeDialerFragment(Object? raw) {
     final t = packets.trim();
     final lower = t.toLowerCase();
     if (lower == 'tlshello' || lower == 'tls_hello') {
-      out['packets'] = lower;
+      out['packets'] = 'tlshello';
     } else {
       final r = _sanitizeFragmentIntRange(t, minVal: 1);
       if (r != null) out['packets'] = r;
@@ -5796,14 +5800,14 @@ Object? sanitizeDialerFragment(Object? raw) {
 
   final rawMaxSplit =
       raw.containsKey('max_split') ? raw['max_split'] : raw['maxSplit'];
-  if (rawMaxSplit is int && rawMaxSplit >= 0) {
-    out['max_split'] = rawMaxSplit;
-  } else if (rawMaxSplit is num &&
-      rawMaxSplit.isFinite &&
-      rawMaxSplit.round() >= 0) {
-    out['max_split'] = rawMaxSplit.round();
+  if (rawMaxSplit is int) {
+    if (rawMaxSplit >= 1) out['max_split'] = rawMaxSplit;
+  } else if (rawMaxSplit is num) {
+    if (rawMaxSplit.isFinite && rawMaxSplit.round() >= 1) {
+      out['max_split'] = rawMaxSplit.round();
+    }
   } else {
-    final normMaxSplit = _sanitizeFragmentIntRange(rawMaxSplit, minVal: 0);
+    final normMaxSplit = _sanitizeFragmentIntRange(rawMaxSplit, minVal: 1);
     if (normMaxSplit != null) out['max_split'] = normMaxSplit;
   }
 

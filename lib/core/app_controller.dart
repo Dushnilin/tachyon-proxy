@@ -1930,7 +1930,7 @@ class AppController extends ChangeNotifier {
   }
 
   /// Добавляет подписку: ядро качает её само, с железными заголовками.
-  Future<void> addSubscription(String url) async {
+  Future<void> addSubscription(String url, {String vpsBinding = ''}) async {
     _lastDuplicateSubscriptionId = null;
     var clean = url.trim();
     final unwrapped = _unwrapSubscriptionDeepLink(clean);
@@ -1958,7 +1958,7 @@ class AppController extends ChangeNotifier {
     await _update(_settings.copyWith(
       subscriptions: [
         ..._settings.subscriptions,
-        SubscriptionEntry(id: id, url: clean),
+        SubscriptionEntry(id: id, url: clean, vpsBinding: vpsBinding),
       ],
     ));
     _lastError = '';
@@ -1966,6 +1966,46 @@ class AppController extends ChangeNotifier {
     await fetchSubscription(id);
   }
 
+  Future<void> importVpsSubscription(
+    String url, {
+    required String binding,
+    String? previousUrl,
+    bool existingOnly = false,
+  }) async {
+    final subscriptions = _settings.subscriptions;
+    final existing = subscriptions.where((sub) => sub.url == url).firstOrNull ??
+        subscriptions.where((sub) => sub.vpsBinding == binding).firstOrNull ??
+        subscriptions.where((sub) => sub.url == previousUrl).firstOrNull;
+    if (existing == null) {
+      if (!existingOnly) await addSubscription(url, vpsBinding: binding);
+      return;
+    }
+    if (existing.url == url && existing.vpsBinding == binding) {
+      if (!existingOnly) await fetchSubscription(existing.id);
+      return;
+    }
+
+    final candidate = existing.copyWith(url: url, vpsBinding: binding);
+    await _update(_settings.copyWith(subscriptions: [
+      for (final sub in _settings.subscriptions)
+        if (sub.id == existing.id) candidate else sub,
+    ]));
+    if (existingOnly && existing.url == url && existing.updatedAt != 0) return;
+
+    var loaded = false;
+    try {
+      loaded = await fetchSubscription(existing.id) > 0;
+    } finally {
+      // Keep the previous link on failure without replacing intervening edits.
+      if (!loaded &&
+          _settings.subscriptions.any((sub) => identical(sub, candidate))) {
+        await _update(_settings.copyWith(subscriptions: [
+          for (final sub in _settings.subscriptions)
+            if (identical(sub, candidate)) existing else sub,
+        ]));
+      }
+    }
+  }
 
   /// Выносит разбор массивных списков узлов в отдельный изолят без захвата `this` (`AppController`).
   static Future<List<Profile>> _parseEngineNodesIsolated(
@@ -2146,6 +2186,7 @@ class AppController extends ChangeNotifier {
     final ownsToken = cancelToken == null && identical(_subsCancelToken, token);
     if (token.isCancelled) return 0;
 
+    final managedVps = sub.vpsBinding.isNotEmpty;
     if (sub.isCombinedGroup) {
       try {
         var total = 0;
@@ -2250,8 +2291,12 @@ class AppController extends ChangeNotifier {
       String? nativeParseErr;
       String? lastHttpErr;
 
+      void logFetchError(String message) {
+        if (!managedVps) debugPrint(message);
+      }
+
       Future<void> tryNativeFetch() async {
-        if (fresh.isNotEmpty) return;
+        if (fresh.isNotEmpty || managedVps) return;
         nativeRes = await bridge.fetchSubscription(
           targetSubUrl,
           sendHwid: true,
@@ -2305,8 +2350,8 @@ class AppController extends ChangeNotifier {
       Future<void> tryHttpCascade({required bool viaProxy}) async {
         if (fresh.isNotEmpty || token.isCancelled) return;
         final client = HttpClient()
-          ..connectionTimeout = Duration(seconds: viaProxy ? 10 : 15)
-          ..badCertificateCallback = ((cert, host, port) => true);
+          ..connectionTimeout = Duration(seconds: viaProxy ? 10 : 15);
+        if (!managedVps) client.badCertificateCallback = (cert, host, port) => true;
         if (viaProxy) {
           client.findProxy = (_) => 'PROXY 127.0.0.1:2080';
         }
@@ -2333,13 +2378,14 @@ class AppController extends ChangeNotifier {
                 if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
                   break;
                 }
+                if (managedVps && !uri.isScheme('https')) break;
                 final sameOrigin =
                     initialUri != null && initialUri.origin == uri.origin;
                 final request = await client.getUrl(uri);
                 request.headers.set('User-Agent', ua);
                 request.headers.set('Accept', 'application/json, text/plain, */*');
                 request.headers.set('Accept-Encoding', 'gzip, deflate');
-                if (hwidSupported && sameOrigin && hwid.isNotEmpty) {
+                if (!managedVps && hwidSupported && sameOrigin && hwid.isNotEmpty) {
                   request.headers.set('X-HWID', hwid);
                   request.headers.set('HWID', hwid);
                   request.headers.set(
@@ -2358,6 +2404,7 @@ class AppController extends ChangeNotifier {
                     );
 
                 if (attemptResp.statusCode >= 300 && attemptResp.statusCode < 400) {
+                  if (managedVps) break;
                   final loc = attemptResp.headers.value(HttpHeaders.locationHeader);
                   await attemptResp.drain();
                   if (loc != null && loc.isNotEmpty) {
@@ -2417,6 +2464,7 @@ class AppController extends ChangeNotifier {
               if (trimmed.toLowerCase().startsWith('<!doctype html') ||
                   trimmed.toLowerCase().startsWith('<html')) {
                 gotHtml = true;
+                if (managedVps) break;
                 final (extractedSubUrl, extractedProfiles) = _extractFromHtmlLanding(
                   trimmed,
                   subId,
@@ -2530,21 +2578,21 @@ class AppController extends ChangeNotifier {
               }
             } on SocketException catch (e) {
               lastHttpErr = e.message.isNotEmpty ? e.message : '$e';
-              debugPrint('[tachyon-sub] http socket error (viaProxy=$viaProxy): $e');
+              logFetchError('[tachyon-sub] http socket error (viaProxy=$viaProxy): $e');
               if (++networkErrors >= 3) break;
               continue;
             } on HandshakeException catch (e) {
               lastHttpErr = e.message.isNotEmpty ? e.message : '$e';
-              debugPrint('[tachyon-sub] http tls error (viaProxy=$viaProxy): $e');
+              logFetchError('[tachyon-sub] http tls error (viaProxy=$viaProxy): $e');
               break;
             } on TimeoutException catch (e) {
               lastHttpErr = 'Таймаут соединения';
-              debugPrint('[tachyon-sub] http timeout (viaProxy=$viaProxy): $e');
+              logFetchError('[tachyon-sub] http timeout (viaProxy=$viaProxy): $e');
               if (++networkErrors >= 3) break;
               continue;
             } catch (e) {
               lastHttpErr = '$e';
-              debugPrint('[tachyon-sub] http error (viaProxy=$viaProxy, ua=$ua): $e');
+              logFetchError('[tachyon-sub] http error (viaProxy=$viaProxy, ua=$ua): $e');
               continue;
             }
           }
@@ -2599,6 +2647,8 @@ class AppController extends ChangeNotifier {
       if (fresh.isEmpty) {
         if (lastStatusCode != 200 && lastStatusCode != 0) {
           _lastError = 'Сервер вернул HTTP $lastStatusCode при загрузке подписки';
+        } else if (managedVps) {
+          _lastError = 'Не удалось загрузить HTTPS-подписку с VPS';
         } else if (gotHtml) {
           _lastError = 'Сервер вернул HTML-страницу вместо серверов (Cloudflare/капча/ошибка хостинга)';
         } else {
@@ -2608,7 +2658,7 @@ class AppController extends ChangeNotifier {
               ? 'Не удалось загрузить подписку ($detail)'
               : 'В ответе подписки не найдено распознаваемых серверов';
         }
-        debugPrint('[tachyon-sub] failed ($subId): $_lastError');
+        logFetchError('[tachyon-sub] failed ($subId): $_lastError');
         notifyListeners();
         return 0;
       }
@@ -2801,7 +2851,9 @@ class AppController extends ChangeNotifier {
       if (token.isCancelled) {
         return 0;
       }
-      _lastError = 'Сбой сети: $e';
+      _lastError = managedVps
+          ? 'Не удалось загрузить HTTPS-подписку с VPS'
+          : 'Сбой сети: $e';
       notifyListeners();
       return 0;
     } finally {
@@ -2872,6 +2924,7 @@ class AppController extends ChangeNotifier {
   Future<void> editSubscription(
     String id, {
     String? url,
+    String? vpsBinding,
     String? name,
     String? customHwid,
     String? networkScope,
@@ -2909,6 +2962,7 @@ class AppController extends ChangeNotifier {
           if (s.id == id)
             s.copyWith(
               url: nextUrl,
+              vpsBinding: vpsBinding ?? (nextUrl == s.url ? s.vpsBinding : ''),
               name: name?.trim() ?? s.name,
               customHwid: nextHwid,
               networkScope: nextScope,

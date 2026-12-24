@@ -44,7 +44,7 @@ class TachyonAppWidget : AppWidgetProvider() {
                     android.util.Log.w("TachyonWidget", "startService(STOP) не удался", it)
                 }
             } else {
-                val res = TunnelLaunchHelper.startTunnelIfReady(context, forceStart = true)
+                val res = TunnelLaunchHelper.startTunnelIfReady(context, forceStart = false)
                 if (res == "no_session" || res == "need_vpn_permission") {
                     val open = Intent(context, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

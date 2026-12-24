@@ -1271,6 +1271,7 @@ class AppController extends ChangeNotifier {
         rootDnsHijack: _settings.rootDnsHijack,
         rootUdpProxy: _settings.rootUdpProxy,
         rootFallback: _settings.rootFallbackToVpn,
+        forceStart: false,
       );
       if (_disposed || error != null) {
         if (!_disposed && error != null) {
@@ -3575,7 +3576,10 @@ class AppController extends ChangeNotifier {
   }
 
   /// Поднимает или опускает туннель.
-  Future<void> toggleTunnel({bool fromFallback = false}) async {
+  Future<void> toggleTunnel({
+    bool fromFallback = false,
+    bool forceStart = true,
+  }) async {
     if (_tunnel.status.isBusy) return;
 
     if (_tunnel.status.isActive || _tunnel.isPausedByWifi) {
@@ -3681,6 +3685,7 @@ class AppController extends ChangeNotifier {
       rootDnsHijack: _settings.rootDnsHijack,
       rootUdpProxy: _settings.rootUdpProxy,
       rootFallback: _settings.rootFallbackToVpn,
+      forceStart: forceStart,
     );
     if (error != null) {
       _activeConfigTrsIds = const {};
@@ -5534,6 +5539,7 @@ class AppController extends ChangeNotifier {
           bridge.recheckHomeWifi(
             homeWifiMode: _settings.homeWifiMode,
             trustedWifiSsids: _settings.trustedWifiSsids,
+            trustedWifiBssids: _settings.trustedWifiBssids,
           ),
         );
       }
@@ -5597,7 +5603,20 @@ class AppController extends ChangeNotifier {
     if (exists) return;
     final next = [..._settings.trustedWifiBssids, clean];
     await _update(_settings.copyWith(trustedWifiBssids: next));
-    if (_tunnel.status.isActive && _settings.trustedWifiDirectRule) {
+    await refreshWifiInfo();
+    await bridge.recheckHomeWifi(
+      homeWifiMode: _settings.homeWifiMode,
+      trustedWifiSsids: _settings.trustedWifiSsids,
+      trustedWifiBssids: next,
+      clearForceOverride: _settings.homeWifiMode,
+    );
+    if (_settings.homeWifiMode &&
+        !_tunnel.status.isActive &&
+        !_tunnel.isPausedByWifi &&
+        isCurrentWifiTrusted &&
+        canConnect) {
+      await toggleTunnel(forceStart: false);
+    } else if (_tunnel.status.isActive && _settings.trustedWifiDirectRule) {
       await _restartActiveTunnel();
     }
   }
@@ -5609,6 +5628,11 @@ class AppController extends ChangeNotifier {
         .where((b) => b.trim().toLowerCase() != target)
         .toList(growable: false);
     await _update(_settings.copyWith(trustedWifiBssids: next));
+    await bridge.recheckHomeWifi(
+      homeWifiMode: _settings.homeWifiMode,
+      trustedWifiSsids: _settings.trustedWifiSsids,
+      trustedWifiBssids: next,
+    );
     if (_tunnel.status.isActive && _settings.trustedWifiDirectRule) {
       await _restartActiveTunnel();
     }
@@ -5648,13 +5672,15 @@ class AppController extends ChangeNotifier {
     await bridge.recheckHomeWifi(
       homeWifiMode: enabled,
       trustedWifiSsids: _settings.trustedWifiSsids,
+      trustedWifiBssids: _settings.trustedWifiBssids,
+      clearForceOverride: enabled,
     );
     if (enabled &&
         !_tunnel.status.isActive &&
         !_tunnel.isPausedByWifi &&
         isCurrentWifiTrusted &&
         canConnect) {
-      await toggleTunnel();
+      await toggleTunnel(forceStart: false);
     }
   }
 
@@ -5681,12 +5707,14 @@ class AppController extends ChangeNotifier {
     await bridge.recheckHomeWifi(
       homeWifiMode: true,
       trustedWifiSsids: next,
+      trustedWifiBssids: _settings.trustedWifiBssids,
+      clearForceOverride: true,
     );
     if (!_tunnel.status.isActive &&
         !_tunnel.isPausedByWifi &&
         isCurrentWifiTrusted &&
         canConnect) {
-      await toggleTunnel();
+      await toggleTunnel(forceStart: false);
     }
   }
 
@@ -5700,6 +5728,7 @@ class AppController extends ChangeNotifier {
     await bridge.recheckHomeWifi(
       homeWifiMode: _settings.homeWifiMode,
       trustedWifiSsids: next,
+      trustedWifiBssids: _settings.trustedWifiBssids,
     );
     await refreshWifiInfo();
   }

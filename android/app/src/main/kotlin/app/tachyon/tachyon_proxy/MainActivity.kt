@@ -393,7 +393,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "requestWifiPermission" -> handleRequestWifiPermission(result)
                     "openLocationSettings" -> handleOpenLocationSettings(result)
                     "openNotificationSettings" -> handleOpenNotificationSettings(result)
-                    "recheckHomeWifi" -> handleRecheckHomeWifi(result)
+                    "recheckHomeWifi" -> handleRecheckHomeWifi(call, result)
                     "forceResumeFromWifi" -> handleForceResumeFromWifi(result)
                     "filesDir" -> result.success(filesDir.absolutePath)
                     "deviceAbi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
@@ -1027,15 +1027,17 @@ class MainActivity : FlutterFragmentActivity() {
         result.success(true)
     }
 
-    private fun handleRecheckHomeWifi(result: MethodChannel.Result) {
+    private fun handleRecheckHomeWifi(call: MethodCall, result: MethodChannel.Result) {
+        val clearForceOverride = call.argument<Boolean>("clearForceOverride") ?: false
         if (TunnelStateHolder.state == TunnelStateHolder.State.Running ||
             TunnelStateHolder.state == TunnelStateHolder.State.Starting ||
             TunnelStateHolder.pausedByWifiSsid.isNotEmpty()
         ) {
             runCatching {
-                val intent = Intent(this, TachyonVpnService::class.java).setAction(
-                    TachyonVpnService.ACTION_RECHECK_WIFI,
-                )
+                val intent = Intent(this, TachyonVpnService::class.java).apply {
+                    action = TachyonVpnService.ACTION_RECHECK_WIFI
+                    putExtra(TachyonVpnService.EXTRA_CLEAR_FORCE_OVERRIDE, clearForceOverride)
+                }
                 startService(intent)
             }
         }
@@ -1184,7 +1186,7 @@ class MainActivity : FlutterFragmentActivity() {
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(installIntent)
     }

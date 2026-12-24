@@ -29,6 +29,7 @@ class SettingsStore {
   AppSettings? _pendingSettings;
   bool? _lastSavedHomeWifiMode;
   String? _lastSavedTrustedWifiJson;
+  String? _lastSavedTrustedBssidJson;
   bool? _lastSavedBroadcastControl;
 
   /// Читает настройки; при отсутствии файла — значения по умолчанию.
@@ -124,16 +125,20 @@ class SettingsStore {
   Future<void> _syncWifiFileIfNeeded(AppSettings settings) async {
     if (directory.isEmpty) return;
     final trustedJson = jsonEncode(settings.trustedWifiSsids);
+    final trustedBssidJson = jsonEncode(settings.trustedWifiBssids);
     if (_lastSavedHomeWifiMode == settings.homeWifiMode &&
         _lastSavedTrustedWifiJson == trustedJson &&
+        _lastSavedTrustedBssidJson == trustedBssidJson &&
         _wifiFile.existsSync()) {
       return;
     }
     _lastSavedHomeWifiMode = settings.homeWifiMode;
     _lastSavedTrustedWifiJson = trustedJson;
+    _lastSavedTrustedBssidJson = trustedBssidJson;
     final payload = jsonEncode({
       'homeWifiMode': settings.homeWifiMode,
       'trustedWifiSsids': settings.trustedWifiSsids,
+      'trustedWifiBssids': settings.trustedWifiBssids,
     });
     try {
       await _wifiTmpFile.writeAsString(payload, flush: true);

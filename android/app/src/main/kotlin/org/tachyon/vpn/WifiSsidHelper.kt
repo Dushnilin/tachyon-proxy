@@ -532,15 +532,22 @@ object WifiSsidHelper {
     @Volatile
     private var lastWifiFileSize: Long = -1L
 
+    data class HomeWifiConfig(
+        val enabled: Boolean,
+        val trustedSsids: List<String>,
+        val trustedBssids: List<String>,
+    )
+
     @Volatile
-    private var cachedHomeWifiConfig: Pair<Boolean, List<String>> = false to emptyList()
+    private var cachedHomeWifiConfig: HomeWifiConfig =
+        HomeWifiConfig(enabled = false, trustedSsids = emptyList(), trustedBssids = emptyList())
 
     /**
      * Читает настройки режима «Домашний интернет» из облегчённого `tachyon-wifi.json`
      * (с откатом на `tachyon-settings.json`) и кэширует результат по `(mtime, size)`.
      * При ошибке чтения/парсинга сохраняет последнюю валидную конфигурацию.
      */
-    fun readHomeWifiConfig(filesDir: File): Pair<Boolean, List<String>> {
+    fun readHomeWifiConfig(filesDir: File): HomeWifiConfig {
         val wifiFile = File(filesDir, "tachyon-wifi.json")
         val file = if (wifiFile.exists()) wifiFile else File(filesDir, "tachyon-settings.json")
         if (!file.exists()) return cachedHomeWifiConfig
@@ -563,7 +570,19 @@ object WifiSsidHelper {
                     if (s.isNotEmpty()) list.add(s)
                 }
             }
-            val parsed = enabled to list
+            val bssidArr = obj.optJSONArray("trustedWifiBssids")
+            val bssidList = ArrayList<String>()
+            if (bssidArr != null) {
+                for (i in 0 until bssidArr.length()) {
+                    val b = cleanBssid(bssidArr.optString(i))
+                    if (b.isNotEmpty()) bssidList.add(b)
+                }
+            }
+            val parsed = HomeWifiConfig(
+                enabled = enabled,
+                trustedSsids = list,
+                trustedBssids = bssidList,
+            )
             cachedHomeWifiConfig = parsed
             lastWifiFilePath = path
             lastWifiFileMtime = mtime
@@ -574,9 +593,23 @@ object WifiSsidHelper {
         }
     }
 
-    fun matchesTrustedWifi(currentSsid: String, trustedSsids: Collection<String>): Boolean {
-        val clean = cleanSsid(currentSsid)
-        if (clean.isEmpty()) return false
-        return trustedSsids.any { it.trim().equals(clean, ignoreCase = true) }
+    fun matchesTrustedWifi(
+        currentSsid: String,
+        currentBssid: String,
+        trustedSsids: Collection<String>,
+        trustedBssids: Collection<String>,
+    ): Boolean {
+        val ssid = cleanSsid(currentSsid)
+        if (ssid.isNotEmpty() && trustedSsids.any { it.trim().equals(ssid, ignoreCase = true) }) {
+            return true
+        }
+        val bssid = cleanBssid(currentBssid)
+        if (bssid.isNotEmpty() && trustedBssids.any { it.trim().equals(bssid, ignoreCase = true) }) {
+            return true
+        }
+        return false
     }
+
+    fun matchesTrustedWifi(currentSsid: String, trustedSsids: Collection<String>): Boolean =
+        matchesTrustedWifi(currentSsid, "", trustedSsids, emptyList())
 }

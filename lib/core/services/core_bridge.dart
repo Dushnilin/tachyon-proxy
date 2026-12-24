@@ -281,6 +281,7 @@ class CoreBridge {
     bool rootDnsHijack = true,
     bool rootUdpProxy = true,
     bool rootFallback = true,
+    bool forceStart = true,
   }) async {
     try {
       final error = await _channel.invokeMethod<String>('start', {
@@ -295,6 +296,7 @@ class CoreBridge {
         'rootDnsHijack': rootDnsHijack,
         'rootUdpProxy': rootUdpProxy,
         'rootFallback': rootFallback,
+        'forceStart': forceStart,
       });
       return error;
     } on PlatformException catch (error) {
@@ -528,11 +530,15 @@ class CoreBridge {
   Future<void> recheckHomeWifi({
     bool? homeWifiMode,
     List<String>? trustedWifiSsids,
+    List<String>? trustedWifiBssids,
+    bool clearForceOverride = false,
   }) async {
     try {
       await _channel.invokeMethod<bool>('recheckHomeWifi', <String, dynamic>{
-        if (homeWifiMode != null) 'homeWifiMode': homeWifiMode,
-        if (trustedWifiSsids != null) 'trustedWifiSsids': trustedWifiSsids,
+        'homeWifiMode': ?homeWifiMode,
+        'trustedWifiSsids': ?trustedWifiSsids,
+        'trustedWifiBssids': ?trustedWifiBssids,
+        'clearForceOverride': clearForceOverride,
       });
     } on PlatformException {
       // Игнорируем ошибку

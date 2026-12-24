@@ -91,7 +91,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final controller = AppScope.read(context);
+    final controller = AppScope.of(context);
     final tokens = context.tokens;
     final q = _query.trim().toLowerCase();
     final filtered = _lines.where((line) {
@@ -188,6 +188,47 @@ class _LogsScreenState extends State<LogsScreen> {
                       ],
                     ],
                   ),
+                ),
+                const SizedBox(height: Space.xs),
+                Row(
+                  children: [
+                    Text(
+                      'Уровень ядра',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: tokens.muted,
+                      ),
+                    ),
+                    const SizedBox(width: Space.sm),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (final level in const [
+                              'error',
+                              'warn',
+                              'info',
+                              'debug',
+                            ]) ...[
+                              FocusableTap(
+                                onTap: () => controller.setLogLevel(level),
+                                child: Pill(
+                                  label: level.toUpperCase(),
+                                  color: controller.settings.logLevel == level
+                                      ? tokens.accent
+                                      : tokens.faint,
+                                  filled: controller.settings.logLevel == level,
+                                ),
+                              ),
+                              if (level != 'debug') const SizedBox(width: 6),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),

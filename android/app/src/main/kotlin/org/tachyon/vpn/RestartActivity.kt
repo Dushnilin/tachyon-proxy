@@ -31,7 +31,7 @@ class RestartActivity : Activity() {
             if (mainIntent != null) {
                 startActivity(mainIntent)
             }
-            finish()
+            finishAndRemoveTask()
             Process.killProcess(Process.myPid())
             exitProcess(0)
         }, 160)
@@ -46,17 +46,22 @@ class RestartActivity : Activity() {
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
                 )
             } ?: return
 
             val restartIntent = Intent(context, RestartActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION,
+                )
                 putExtra(EXTRA_MAIN_INTENT, nextIntent)
             }
             context.startActivity(restartIntent)
             if (context is Activity) {
-                context.finish()
+                context.finishAndRemoveTask()
             }
             Process.killProcess(Process.myPid())
             exitProcess(0)

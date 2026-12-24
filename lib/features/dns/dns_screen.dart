@@ -4,6 +4,7 @@ import '../../app/app.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/widgets/morphe.dart';
 import '../../core/app_controller.dart';
+import '../../core/l10n/app_locale.dart';
 import '../../core/models/runtime_config.dart';
 import '../../core/services/dns_benchmark.dart';
 
@@ -114,6 +115,37 @@ class DnsScreen extends StatelessWidget {
                   onChanged: (value) => controller.setDns(
                     dns.copyWith(matchResponseFallback: value),
                   ),
+                ),
+                const Hairline(),
+                SwitchRow(
+                  title: AppLocale.tr(
+                    'Авто-подавление upstream FakeIP',
+                    'Auto-suppress upstream FakeIP',
+                  ),
+                  subtitle: controller.upstreamFakeIpDetected
+                      ? AppLocale.tr(
+                          'Обнаружен FakeIP на роутере — локальный FakeIP подавлен',
+                          'Upstream FakeIP detected — local FakeIP suppressed',
+                        )
+                      : AppLocale.tr(
+                          'Отключать локальный FakeIP при работе за роутером с FakeIP',
+                          'Disable local FakeIP when upstream router already uses FakeIP',
+                        ),
+                  value: controller.settings.autoSuppressUpstreamFakeIp,
+                  onChanged: controller.setAutoSuppressUpstreamFakeIp,
+                ),
+                const Hairline(),
+                SwitchRow(
+                  title: AppLocale.tr(
+                    'Фильтрация рекламы (AdBlock)',
+                    'Ad blocking (AdBlock)',
+                  ),
+                  subtitle: AppLocale.tr(
+                    'Локальные правила reject и списки ads_hagezi_pro',
+                    'Local reject rules and ads_hagezi_pro lists',
+                  ),
+                  value: controller.settings.adBlockEnabled,
+                  onChanged: controller.setAdBlockEnabled,
                 ),
                 const Hairline(),
                 const SizedBox(height: Space.sm),

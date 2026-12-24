@@ -2324,6 +2324,16 @@ class _RootDataplaneSection extends StatelessWidget {
                           ),
                       ],
                     ),
+                    if (!probe.ebpfSupported && probe.reason.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'eBPF: ${probe.reason}',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: tokens.muted,
+                        ),
+                      ),
+                    ],
                   ],
                   if (tunnel.activeDataplane.isNotEmpty) ...[
                     const SizedBox(height: 6),

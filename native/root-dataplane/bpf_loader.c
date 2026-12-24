@@ -80,7 +80,19 @@ static long sys_bpf_call(enum bpf_cmd cmd, union bpf_attr *attr, size_t size) {
     return syscall(SYS_bpf, cmd, attr, size);
 }
 
-static int find_cgroup2_path(char *out, size_t out_sz) {
+static size_t append_unique_path(char paths[][256], size_t count, size_t max_paths, const char *p) {
+    if (!p || p[0] == '\0' || count >= max_paths) return count;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(paths[i], p) == 0) return count;
+    }
+    snprintf(paths[count], 256, "%s", p);
+    return count + 1;
+}
+
+static size_t collect_cgroup2_paths(char paths[][256], size_t max_paths) {
+    char raw[16][256];
+    size_t raw_cnt = 0;
+
     FILE *f = fopen("/proc/mounts", "r");
     if (f) {
         char line[512];
@@ -88,18 +100,75 @@ static int find_cgroup2_path(char *out, size_t out_sz) {
             char dev[128], mnt[256], fs[64];
             if (sscanf(line, "%127s %255s %63s", dev, mnt, fs) == 3) {
                 if (strcmp(fs, "cgroup2") == 0) {
-                    snprintf(out, out_sz, "%s", mnt);
-                    fclose(f);
-                    return 0;
+                    raw_cnt = append_unique_path(raw, raw_cnt, 16, mnt);
                 }
             }
         }
         fclose(f);
     }
+
+    size_t out_cnt = 0;
+    static const char *const k_priority[] = { "/sys/fs/cgroup", "/dev/cg2_bpf" };
+    for (size_t p = 0; p < sizeof(k_priority) / sizeof(k_priority[0]); p++) {
+        for (size_t i = 0; i < raw_cnt; i++) {
+            if (strcmp(raw[i], k_priority[p]) == 0) {
+                out_cnt = append_unique_path(paths, out_cnt, max_paths, raw[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < raw_cnt; i++) {
+        out_cnt = append_unique_path(paths, out_cnt, max_paths, raw[i]);
+    }
+
     struct stat st;
     if (stat("/sys/fs/cgroup/cgroup.procs", &st) == 0) {
-        snprintf(out, out_sz, "%s", "/sys/fs/cgroup");
+        out_cnt = append_unique_path(paths, out_cnt, max_paths, "/sys/fs/cgroup");
+    }
+    if (stat("/dev/cg2_bpf/cgroup.procs", &st) == 0 ||
+        (stat("/dev/cg2_bpf", &st) == 0 && S_ISDIR(st.st_mode))) {
+        out_cnt = append_unique_path(paths, out_cnt, max_paths, "/dev/cg2_bpf");
+    }
+    return out_cnt;
+}
+
+static int attach_bpf_prog_to_cgroup(int cg_fd, int prog_fd, enum bpf_attach_type attach_type,
+                                     int *out_link_fd, char *err, size_t err_sz) {
+    union bpf_attr link_attr;
+    memset(&link_attr, 0, sizeof(link_attr));
+    link_attr.link_create.prog_fd = (uint32_t)prog_fd;
+    link_attr.link_create.target_fd = (uint32_t)cg_fd;
+    link_attr.link_create.attach_type = (uint32_t)attach_type;
+    int link_fd = (int)sys_bpf_call(BPF_LINK_CREATE, &link_attr, sizeof(link_attr));
+    if (link_fd >= 0) {
+        if (out_link_fd) *out_link_fd = link_fd;
         return 0;
+    }
+
+    union bpf_attr att;
+    memset(&att, 0, sizeof(att));
+    att.target_fd = (uint32_t)cg_fd;
+    att.attach_bpf_fd = (uint32_t)prog_fd;
+    att.attach_type = (uint32_t)attach_type;
+    att.attach_flags = BPF_F_ALLOW_MULTI;
+    if (sys_bpf_call(BPF_PROG_ATTACH, &att, sizeof(att)) == 0) {
+        if (out_link_fd) *out_link_fd = -1;
+        return 0;
+    }
+
+    int multi_err = errno;
+    memset(&att, 0, sizeof(att));
+    att.target_fd = (uint32_t)cg_fd;
+    att.attach_bpf_fd = (uint32_t)prog_fd;
+    att.attach_type = (uint32_t)attach_type;
+    att.attach_flags = 0;
+    if (sys_bpf_call(BPF_PROG_ATTACH, &att, sizeof(att)) == 0) {
+        if (out_link_fd) *out_link_fd = -1;
+        return 0;
+    }
+
+    if (err && err_sz > 0) {
+        snprintf(err, err_sz, "cgroup attach failed (multi: %s, single: %s)",
+                 strerror(multi_err), strerror(errno));
     }
     return -1;
 }
@@ -246,7 +315,11 @@ void rootd_bpf_probe(struct rootd_probe_info *info) {
         snprintf(info->kernel, sizeof(info->kernel), "%s", uts.release);
     }
 
-    if (find_cgroup2_path(info->cgroup2_path, sizeof(info->cgroup2_path)) != 0) {
+    char cg_paths[16][256];
+    size_t cg_cnt = collect_cgroup2_paths(cg_paths, 16);
+    if (cg_cnt > 0) {
+        snprintf(info->cgroup2_path, sizeof(info->cgroup2_path), "%s", cg_paths[0]);
+    } else {
         info->cgroup2_path[0] = '\0';
     }
 
@@ -275,50 +348,50 @@ void rootd_bpf_probe(struct rootd_probe_info *info) {
     }
     info->bpf_syscall = true;
 
-    if (info->cgroup2_path[0] != '\0') {
-        int cg_fd = open(info->cgroup2_path, O_RDONLY | O_DIRECTORY);
-        if (cg_fd >= 0) {
-            union bpf_attr link_attr;
-            memset(&link_attr, 0, sizeof(link_attr));
-            link_attr.link_create.prog_fd = (uint32_t)prog_fd;
-            link_attr.link_create.target_fd = (uint32_t)cg_fd;
-            link_attr.link_create.attach_type = BPF_CGROUP_INET4_CONNECT;
-            int link_fd = (int)sys_bpf_call(BPF_LINK_CREATE, &link_attr, sizeof(link_attr));
-            if (link_fd >= 0) {
-                info->bpf_link = true;
-                info->ebpf_supported = true;
-                close(link_fd);
-            } else {
-                info->bpf_link = false;
-                /* Проверяем fallback через BPF_PROG_ATTACH + DETACH */
-                union bpf_attr att;
-                memset(&att, 0, sizeof(att));
-                att.target_fd = (uint32_t)cg_fd;
-                att.attach_bpf_fd = (uint32_t)prog_fd;
-                att.attach_type = BPF_CGROUP_INET4_CONNECT;
-                att.attach_flags = BPF_F_ALLOW_MULTI;
-                if (sys_bpf_call(BPF_PROG_ATTACH, &att, sizeof(att)) == 0) {
-                    info->ebpf_supported = true;
-                    memset(&att, 0, sizeof(att));
-                    att.target_fd = (uint32_t)cg_fd;
-                    att.attach_bpf_fd = (uint32_t)prog_fd;
-                    att.attach_type = BPF_CGROUP_INET4_CONNECT;
-                    (void)sys_bpf_call(BPF_PROG_DETACH, &att, sizeof(att));
-                } else {
-                    info->ebpf_supported = false;
-                    snprintf(info->reason, sizeof(info->reason),
-                             "cgroup attach failed: %s", strerror(errno));
-                }
-            }
-            close(cg_fd);
-        } else {
-            info->ebpf_supported = false;
-            snprintf(info->reason, sizeof(info->reason),
-                     "cannot open cgroup2 %s: %s", info->cgroup2_path, strerror(errno));
-        }
-    } else {
+    if (cg_cnt == 0) {
         info->ebpf_supported = false;
         snprintf(info->reason, sizeof(info->reason), "cgroup2 not mounted");
+        close(prog_fd);
+        return;
+    }
+
+    char last_err[256] = {0};
+    bool attached = false;
+    for (size_t i = 0; i < cg_cnt; i++) {
+        int cg_fd = open(cg_paths[i], O_RDONLY | O_DIRECTORY);
+        if (cg_fd < 0) {
+            snprintf(last_err, sizeof(last_err),
+                     "cannot open cgroup2 %s: %s", cg_paths[i], strerror(errno));
+            continue;
+        }
+        int link_fd = -1;
+        char att_err[256] = {0};
+        if (attach_bpf_prog_to_cgroup(cg_fd, prog_fd, BPF_CGROUP_INET4_CONNECT,
+                                      &link_fd, att_err, sizeof(att_err)) == 0) {
+            snprintf(info->cgroup2_path, sizeof(info->cgroup2_path), "%s", cg_paths[i]);
+            info->ebpf_supported = true;
+            info->bpf_link = (link_fd >= 0);
+            if (link_fd >= 0) {
+                close(link_fd);
+            } else {
+                union bpf_attr det;
+                memset(&det, 0, sizeof(det));
+                det.target_fd = (uint32_t)cg_fd;
+                det.attach_bpf_fd = (uint32_t)prog_fd;
+                det.attach_type = BPF_CGROUP_INET4_CONNECT;
+                (void)sys_bpf_call(BPF_PROG_DETACH, &det, sizeof(det));
+            }
+            close(cg_fd);
+            attached = true;
+            break;
+        }
+        snprintf(last_err, sizeof(last_err), "%s: %s", cg_paths[i], att_err);
+        close(cg_fd);
+    }
+
+    if (!attached) {
+        info->ebpf_supported = false;
+        snprintf(info->reason, sizeof(info->reason), "%s", last_err);
     }
 
     close(prog_fd);
@@ -516,18 +589,69 @@ int rootd_bpf_start(struct rootd_bpf_runtime *rt, const struct rootd_config *cfg
         return -1;
     }
 
-    char cg_path[256];
-    if (find_cgroup2_path(cg_path, sizeof(cg_path)) != 0) {
+    char cg_paths[16][256];
+    size_t cg_cnt = collect_cgroup2_paths(cg_paths, 16);
+    if (cg_cnt == 0) {
         free(shdrs);
         close_runtime_fds(rt);
         snprintf(err, err_sz, "cgroup2 not mounted");
         return -1;
     }
-    rt->cgroup_fd = open(cg_path, O_RDONLY | O_DIRECTORY);
+
+    static const struct bpf_insn probe_insns[2] = {
+        { .code = 0xb7, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 1 },
+        { .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
+    };
+    int probe_fd = bpf_prog_load_fd(
+        BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+        BPF_CGROUP_INET4_CONNECT,
+        probe_insns,
+        2,
+        "tachyon_pick",
+        NULL,
+        0);
+    int first_open_fd = -1;
+    char open_err[256] = {0};
+    for (size_t i = 0; i < cg_cnt; i++) {
+        int cg_fd = open(cg_paths[i], O_RDONLY | O_DIRECTORY);
+        if (cg_fd < 0) {
+            snprintf(open_err, sizeof(open_err), "open %s: %s", cg_paths[i], strerror(errno));
+            continue;
+        }
+        if (probe_fd >= 0) {
+            int test_link = -1;
+            if (attach_bpf_prog_to_cgroup(cg_fd, probe_fd, BPF_CGROUP_INET4_CONNECT,
+                                          &test_link, NULL, 0) == 0) {
+                if (test_link >= 0) {
+                    close(test_link);
+                } else {
+                    union bpf_attr det;
+                    memset(&det, 0, sizeof(det));
+                    det.target_fd = (uint32_t)cg_fd;
+                    det.attach_bpf_fd = (uint32_t)probe_fd;
+                    det.attach_type = BPF_CGROUP_INET4_CONNECT;
+                    (void)sys_bpf_call(BPF_PROG_DETACH, &det, sizeof(det));
+                }
+                rt->cgroup_fd = cg_fd;
+                break;
+            }
+        }
+        if (first_open_fd < 0) {
+            first_open_fd = cg_fd;
+        } else {
+            close(cg_fd);
+        }
+    }
+    if (probe_fd >= 0) close(probe_fd);
+    if (rt->cgroup_fd < 0) {
+        rt->cgroup_fd = first_open_fd;
+    } else if (first_open_fd >= 0) {
+        close(first_open_fd);
+    }
     if (rt->cgroup_fd < 0) {
         free(shdrs);
         close_runtime_fds(rt);
-        snprintf(err, err_sz, "open %s: %s", cg_path, strerror(errno));
+        snprintf(err, err_sz, "%s", open_err[0] ? open_err : "cannot open cgroup2");
         return -1;
     }
 
@@ -536,6 +660,7 @@ int rootd_bpf_start(struct rootd_bpf_runtime *rt, const struct rootd_config *cfg
 
     for (size_t p = 0; p < sizeof(k_progs) / sizeof(k_progs[0]); p++) {
         const struct prog_spec *spec = &k_progs[p];
+        bool is_required = spec->required && (strcmp(spec->sec_name, "cgroup/connect6") != 0 || cfg->ipv6);
         int sec_idx = -1;
         for (uint16_t i = 0; i < eh.e_shnum; i++) {
             if (shdrs[i].sh_name < shstr_sz && strcmp(shstr + shdrs[i].sh_name, spec->sec_name) == 0) {
@@ -545,7 +670,7 @@ int rootd_bpf_start(struct rootd_bpf_runtime *rt, const struct rootd_config *cfg
         }
         if (sec_idx < 0 || shdrs[sec_idx].sh_size == 0 || (shdrs[sec_idx].sh_size % 8) != 0 ||
             shdrs[sec_idx].sh_offset + shdrs[sec_idx].sh_size > elf_len) {
-            if (spec->required) {
+            if (is_required) {
                 free(shdrs);
                 close_runtime_fds(rt);
                 snprintf(err, err_sz, "missing ELF section %s", spec->sec_name);
@@ -622,7 +747,7 @@ int rootd_bpf_start(struct rootd_bpf_runtime *rt, const struct rootd_config *cfg
                                        load_err, sizeof(load_err));
         free(insns);
         if (prog_fd < 0) {
-            if (spec->required) {
+            if (is_required) {
                 if (legacy_f) fclose(legacy_f);
                 free(shdrs);
                 close_runtime_fds(rt);
@@ -633,43 +758,30 @@ int rootd_bpf_start(struct rootd_bpf_runtime *rt, const struct rootd_config *cfg
             continue;
         }
 
-        union bpf_attr link_attr;
-        memset(&link_attr, 0, sizeof(link_attr));
-        link_attr.link_create.prog_fd = (uint32_t)prog_fd;
-        link_attr.link_create.target_fd = (uint32_t)rt->cgroup_fd;
-        link_attr.link_create.attach_type = (uint32_t)spec->attach_type;
-        int link_fd = (int)sys_bpf_call(BPF_LINK_CREATE, &link_attr, sizeof(link_attr));
+        int link_fd = -1;
+        char att_err[256] = {0};
+        if (attach_bpf_prog_to_cgroup(rt->cgroup_fd, prog_fd, spec->attach_type,
+                                      &link_fd, att_err, sizeof(att_err)) != 0) {
+            close(prog_fd);
+            if (is_required) {
+                if (legacy_f) fclose(legacy_f);
+                free(shdrs);
+                close_runtime_fds(rt);
+                snprintf(err, err_sz, "attach(%s): %s", spec->sec_name, att_err);
+                return -1;
+            }
+            fprintf(stderr, "warn: optional BPF attach %s skipped: %s\n", spec->sec_name, att_err);
+            continue;
+        }
         if (link_fd >= 0) {
             rt->used_bpf_link = true;
-            rt->prog_fds[rt->attached_count] = prog_fd;
-            rt->link_fds[rt->attached_count] = link_fd;
-            rt->attach_types[rt->attached_count] = (uint32_t)spec->attach_type;
-            rt->attached_count++;
-        } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) {
-            union bpf_attr att;
-            memset(&att, 0, sizeof(att));
-            att.target_fd = (uint32_t)rt->cgroup_fd;
-            att.attach_bpf_fd = (uint32_t)prog_fd;
-            att.attach_type = (uint32_t)spec->attach_type;
-            att.attach_flags = BPF_F_ALLOW_MULTI;
-            if (sys_bpf_call(BPF_PROG_ATTACH, &att, sizeof(att)) != 0) {
-                int att_err = errno;
-                close(prog_fd);
-                if (spec->required) {
-                    if (legacy_f) fclose(legacy_f);
-                    free(shdrs);
-                    close_runtime_fds(rt);
-                    snprintf(err, err_sz, "bpf_prog_attach(%s): %s", spec->sec_name, strerror(att_err));
-                    return -1;
-                }
-                fprintf(stderr, "warn: optional BPF attach %s skipped: %s\n", spec->sec_name, strerror(att_err));
-                continue;
-            }
-            rt->prog_fds[rt->attached_count] = prog_fd;
-            rt->link_fds[rt->attached_count] = -1;
-            rt->attach_types[rt->attached_count] = (uint32_t)spec->attach_type;
-            rt->attached_count++;
+        }
+        rt->prog_fds[rt->attached_count] = prog_fd;
+        rt->link_fds[rt->attached_count] = link_fd;
+        rt->attach_types[rt->attached_count] = (uint32_t)spec->attach_type;
+        rt->attached_count++;
 
+        if (link_fd < 0) {
             if (!legacy_f && cfg->state_dir[0] != '\0') {
                 char lpath[PATH_MAX];
                 snprintf(lpath, sizeof(lpath), "%s/root-bpf-legacy.state", cfg->state_dir);
@@ -679,18 +791,6 @@ int rootd_bpf_start(struct rootd_bpf_runtime *rt, const struct rootd_config *cfg
             if (legacy_f && pid != 0) {
                 fprintf(legacy_f, "%u %u\n", (uint32_t)spec->attach_type, pid);
             }
-        } else {
-            int lerr = errno;
-            close(prog_fd);
-            if (spec->required) {
-                if (legacy_f) fclose(legacy_f);
-                free(shdrs);
-                close_runtime_fds(rt);
-                snprintf(err, err_sz, "bpf_link_create(%s): %s", spec->sec_name, strerror(lerr));
-                return -1;
-            }
-            fprintf(stderr, "warn: optional BPF link %s skipped: %s\n", spec->sec_name, strerror(lerr));
-            continue;
         }
 
         if (strcmp(spec->sec_name, "cgroup/sendmsg4") == 0) send4_ok = true;
@@ -810,11 +910,15 @@ void rootd_bpf_cleanup_legacy(const char *state_dir) {
     FILE *f = fopen(lpath, "r");
     if (!f) return;
 
-    char cg_path[256];
-    int cg_fd = (find_cgroup2_path(cg_path, sizeof(cg_path)) == 0)
-                    ? open(cg_path, O_RDONLY | O_DIRECTORY)
-                    : -1;
-    if (cg_fd >= 0) {
+    char cg_paths[16][256];
+    size_t cg_cnt = collect_cgroup2_paths(cg_paths, 16);
+    int cg_fds[16];
+    size_t open_cnt = 0;
+    for (size_t i = 0; i < cg_cnt; i++) {
+        int fd = open(cg_paths[i], O_RDONLY | O_DIRECTORY);
+        if (fd >= 0) cg_fds[open_cnt++] = fd;
+    }
+    if (open_cnt > 0) {
         uint32_t atype = 0, pid = 0;
         while (fscanf(f, "%u %u", &atype, &pid) == 2) {
             union bpf_attr get_attr;
@@ -822,16 +926,18 @@ void rootd_bpf_cleanup_legacy(const char *state_dir) {
             get_attr.prog_id = pid;
             int pfd = (int)sys_bpf_call(BPF_PROG_GET_FD_BY_ID, &get_attr, sizeof(get_attr));
             if (pfd >= 0) {
-                union bpf_attr det;
-                memset(&det, 0, sizeof(det));
-                det.target_fd = (uint32_t)cg_fd;
-                det.attach_bpf_fd = (uint32_t)pfd;
-                det.attach_type = atype;
-                (void)sys_bpf_call(BPF_PROG_DETACH, &det, sizeof(det));
+                for (size_t i = 0; i < open_cnt; i++) {
+                    union bpf_attr det;
+                    memset(&det, 0, sizeof(det));
+                    det.target_fd = (uint32_t)cg_fds[i];
+                    det.attach_bpf_fd = (uint32_t)pfd;
+                    det.attach_type = atype;
+                    (void)sys_bpf_call(BPF_PROG_DETACH, &det, sizeof(det));
+                }
                 close(pfd);
             }
         }
-        close(cg_fd);
+        for (size_t i = 0; i < open_cnt; i++) close(cg_fds[i]);
     }
     fclose(f);
     unlink(lpath);

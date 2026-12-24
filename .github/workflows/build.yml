@@ -263,6 +263,7 @@ jobs:
 
       - name: Generate version.json, apps.json and SHA256SUMS.txt
         run: |
+          latest_tag="${{ needs.check-core.outputs.latest_tag }}"
           core_ver="${{ needs.check-core.outputs.latest_core }}"
           app_ver="${{ needs.check-core.outputs.app_ver }}"
           ipa_size=$(stat -c%s dist/tachyon-proxy-ios.ipa 2>/dev/null || wc -c < dist/tachyon-proxy-ios.ipa | tr -d ' ')
@@ -279,12 +280,9 @@ jobs:
             "apk_android_tv": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-android-tv.apk",
             "ipa_ios": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-proxy-ios.ipa",
             "apps_json": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/apps.json",
-            "ios_installer_windows": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-ios-installer-windows-x86_64.exe",
-            "ios_installer_macos": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-ios-installer-macos-arm64",
-            "ios_installer_linux": "https://github.com/Dushnilin/tachyon-proxy/releases/download/latest/tachyon-ios-installer-linux-x86_64",
-            "so_arm64": "https://github.com/Dushnilin/tachyon-core/releases/latest/download/libtachyon-arm64-v8a.so",
-            "so_armv7": "https://github.com/Dushnilin/tachyon-core/releases/latest/download/libtachyon-armeabi-v7a.so",
-            "so_x86_64": "https://github.com/Dushnilin/tachyon-core/releases/latest/download/libtachyon-x86_64.so"
+            "so_arm64": "https://github.com/Dushnilin/tachyon-core/releases/download/${latest_tag}/libtachyon-arm64-v8a.so",
+            "so_armv7": "https://github.com/Dushnilin/tachyon-core/releases/download/${latest_tag}/libtachyon-armeabi-v7a.so",
+            "so_x86_64": "https://github.com/Dushnilin/tachyon-core/releases/download/${latest_tag}/libtachyon-x86_64.so"
           }
           EOF
 
@@ -368,7 +366,7 @@ jobs:
           | Платформа | Файл | Назначение |
           |:---|:---|:---|
           | Android (\`arm64-v8a\`) | \`tachyon-proxy-arm64-v8a.apk\` | Основная сборка для смартфонов и планшетов Android 7.0+ |
-          | iOS / iPadOS 15.0+ (\`arm64\`) | \`tachyon-proxy-ios.ipa\` | Сборка с \`NEPacketTunnelProvider\` (установка через \`tachyon-ios-installer\`, Feather, ESign, TrollStore) |
+          | iOS / iPadOS 15.0+ (\`arm64\`) | \`tachyon-proxy-ios.ipa\` | Сборка с \`NEPacketTunnelProvider\` (установка через Feather, ESign, SideStore, TrollStore) |
           | Источник обновлений iOS | \`apps.json\` | Манифест источника для Feather / SideStore / AltStore |
           | Android TV / Google TV | \`tachyon-proxy-android-tv.apk\` | Сборка для телевизоров и ТВ-приставок (\`Leanback\`, управление с пульта) |
           | Android (\`armeabi-v7a\`) | \`tachyon-proxy-armeabi-v7a.apk\` | Сборка для 32-битных ARM-устройств |

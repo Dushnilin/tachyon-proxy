@@ -765,6 +765,7 @@ class Profile {
         cleanExtra['transport'] = normalizeXhttpTransport(Map<String, dynamic>.from(tr));
       }
     }
+    sanitizeDialerFragmentOptions(cleanExtra, outboundType: type);
 
     String? normalizeGoDuration(Object? raw) {
       if (raw == null) return null;
@@ -1254,6 +1255,10 @@ class Profile {
         rawExtra['transport'] = normalizeXhttpTransport(tr);
       }
     }
+    sanitizeDialerFragmentOptions(
+      rawExtra,
+      outboundType: ((json['type'] as String?) ?? 'vless').toLowerCase(),
+    );
     if (rawExtra['chain_outbounds'] is List) {
       rawExtra['chain_outbounds'] = (rawExtra['chain_outbounds'] as List)
           .whereType<Map>()
@@ -5626,7 +5631,311 @@ Map<String, dynamic> normalizeOutboundNode(Map<String, dynamic> rawNode) {
       node['transport'] = normalizeXhttpTransport(tr);
     }
   }
+  sanitizeDialerFragmentOptions(node);
   return node;
+}
+
+String? _sanitizeFragmentIntRange(Object? val, {required int minVal}) {
+  if (val == null) return null;
+  int? clampLo;
+  int? hi;
+  if (val is num) {
+    if (!val.isFinite) return null;
+    final n = val.round();
+    if (n < minVal) return null;
+    return n.toString();
+  } else if (val is String) {
+    final s = val.trim();
+    if (s.isEmpty) return null;
+    final dashIdx = s.indexOf('-', 1);
+    if (dashIdx > 0 && !s.substring(0, dashIdx).toLowerCase().endsWith('e')) {
+      final a = _parseXhttpIntPart(s.substring(0, dashIdx));
+      final b = _parseXhttpIntPart(s.substring(dashIdx + 1));
+      if (a == null || b == null) return null;
+      clampLo = a < b ? a : b;
+      hi = a < b ? b : a;
+    } else {
+      final single = _parseXhttpIntPart(s);
+      if (single == null || single < minVal) return null;
+      return single.toString();
+    }
+  } else if (val is List && val.length == 2) {
+    final a = _parseXhttpIntPart(val[0]);
+    final b = _parseXhttpIntPart(val[1]);
+    if (a == null || b == null) return null;
+    clampLo = a < b ? a : b;
+    hi = a < b ? b : a;
+  } else if (val is Map &&
+      (val.containsKey('from') ||
+          val.containsKey('to') ||
+          val.containsKey('From') ||
+          val.containsKey('To'))) {
+    final rawFrom = val.containsKey('from') ? val['from'] : val['From'];
+    final rawTo = val.containsKey('to') ? val['to'] : val['To'];
+    final a = _parseXhttpIntPart(rawFrom) ?? 0;
+    final b = _parseXhttpIntPart(rawTo) ?? a;
+    clampLo = a < b ? a : b;
+    hi = a < b ? b : a;
+  } else {
+    return null;
+  }
+  if (hi < minVal) return null;
+  final lo = clampLo < minVal ? minVal : clampLo;
+  return lo == hi ? '$lo' : '$lo-$hi';
+}
+
+({double ms, String clean})? _parseDelayTokenMs(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return null;
+  final match = RegExp(r'^(\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|s|m|h)?$',
+          caseSensitive: false)
+      .firstMatch(s);
+  if (match == null) return null;
+  final numStr = match.group(1)!;
+  final unit = (match.group(2) ?? '').toLowerCase();
+  if (unit.isEmpty && numStr.contains('.')) return null;
+  final value = double.tryParse(numStr);
+  if (value == null || !value.isFinite || value < 0) return null;
+  final factor = switch (unit) {
+    'ns' => 1e-6,
+    'us' || 'µs' || 'μs' => 1e-3,
+    's' => 1000.0,
+    'm' => 60000.0,
+    'h' => 3600000.0,
+    _ => 1.0,
+  };
+  return (ms: value * factor, clean: '$numStr$unit');
+}
+
+String? _sanitizeFragmentDelayRange(Object? val) {
+  if (val == null) return null;
+  if (val is num) {
+    if (!val.isFinite || val < 0) return null;
+    return val.round().toString();
+  }
+  if (val is List && val.length == 2) {
+    final a = _parseXhttpIntPart(val[0]);
+    final b = _parseXhttpIntPart(val[1]);
+    if (a == null || b == null || (a < 0 && b < 0)) return null;
+    var lo = a < b ? a : b;
+    final hi = a < b ? b : a;
+    if (lo < 0) lo = 0;
+    return lo == hi ? '$lo' : '$lo-$hi';
+  }
+  if (val is Map &&
+      (val.containsKey('from') ||
+          val.containsKey('to') ||
+          val.containsKey('From') ||
+          val.containsKey('To'))) {
+    final rawFrom = val.containsKey('from') ? val['from'] : val['From'];
+    final rawTo = val.containsKey('to') ? val['to'] : val['To'];
+    final a = _parseXhttpIntPart(rawFrom) ?? 0;
+    final b = _parseXhttpIntPart(rawTo) ?? a;
+    if (a < 0 && b < 0) return null;
+    var lo = a < b ? a : b;
+    final hi = a < b ? b : a;
+    if (lo < 0) lo = 0;
+    return lo == hi ? '$lo' : '$lo-$hi';
+  }
+  if (val is String) {
+    final s = val.trim();
+    if (s.isEmpty) return null;
+    final dashIdx = s.indexOf('-', 1);
+    if (dashIdx > 0) {
+      final a = _parseDelayTokenMs(s.substring(0, dashIdx));
+      final b = _parseDelayTokenMs(s.substring(dashIdx + 1));
+      if (a != null && b != null) {
+        final lo = a.ms <= b.ms ? a : b;
+        final hi = a.ms <= b.ms ? b : a;
+        return lo.ms == hi.ms ? lo.clean : '${lo.clean}-${hi.clean}';
+      }
+      return null;
+    }
+    final single = _parseDelayTokenMs(s);
+    return single?.clean;
+  }
+  return null;
+}
+
+/// Нормализует объект `fragment` / `tcp_fragment` в соответствии с `check_dialer_fragment` ядра.
+Object? sanitizeDialerFragment(Object? raw) {
+  if (raw == null) return null;
+  if (raw is bool) return raw;
+  if (raw is! Map) return null;
+
+  final out = <String, dynamic>{};
+  final enabled = raw['enabled'];
+  if (enabled is bool) out['enabled'] = enabled;
+
+  final packets = raw['packets'];
+  if (packets is num && packets.isFinite && packets.round() >= 1) {
+    out['packets'] = packets.round();
+  } else if (packets is String) {
+    final t = packets.trim();
+    final lower = t.toLowerCase();
+    if (lower == 'tlshello' || lower == 'tls_hello') {
+      out['packets'] = lower;
+    } else {
+      final r = _sanitizeFragmentIntRange(t, minVal: 1);
+      if (r != null) out['packets'] = r;
+    }
+  } else if (packets != null) {
+    final r = _sanitizeFragmentIntRange(packets, minVal: 1);
+    if (r != null) out['packets'] = r;
+  }
+
+  final rawLengths = raw.containsKey('lengths') ? raw['lengths'] : raw['length'];
+  final normLengths = _sanitizeFragmentIntRange(rawLengths, minVal: 1);
+  if (normLengths != null) out['lengths'] = normLengths;
+
+  final rawDelays = raw.containsKey('delays')
+      ? raw['delays']
+      : (raw.containsKey('delay') ? raw['delay'] : raw['interval']);
+  final normDelays = _sanitizeFragmentDelayRange(rawDelays);
+  if (normDelays != null) out['delays'] = normDelays;
+
+  final rawMaxSplit =
+      raw.containsKey('max_split') ? raw['max_split'] : raw['maxSplit'];
+  if (rawMaxSplit is int && rawMaxSplit >= 0) {
+    out['max_split'] = rawMaxSplit;
+  } else if (rawMaxSplit is num &&
+      rawMaxSplit.isFinite &&
+      rawMaxSplit.round() >= 0) {
+    out['max_split'] = rawMaxSplit.round();
+  } else {
+    final normMaxSplit = _sanitizeFragmentIntRange(rawMaxSplit, minVal: 0);
+    if (normMaxSplit != null) out['max_split'] = normMaxSplit;
+  }
+
+  return out.isEmpty ? null : out;
+}
+
+Map<String, dynamic> _sanitizeFinalmaskDelayFields(
+  Map<String, dynamic> target,
+  List<String> fields,
+) {
+  final out = Map<String, dynamic>.from(target);
+  for (final f in fields) {
+    if (!out.containsKey(f)) continue;
+    final norm = _sanitizeFragmentDelayRange(out[f]);
+    if (norm == null) {
+      out.remove(f);
+    } else {
+      out[f] = norm;
+    }
+  }
+  return out;
+}
+
+Map<String, dynamic>? _sanitizeFinalmaskTcpItem(Map rawItem) {
+  final item = Map<String, dynamic>.from(rawItem);
+  final ty = (item['type'] ?? '').toString().trim().toLowerCase();
+  if (ty.isEmpty) return null;
+  if (ty == 'fragment' || ty == 'tcp_fragment') {
+    if (item['settings'] is Map) {
+      final norm = sanitizeDialerFragment(item['settings']);
+      if (norm == null) {
+        item.remove('settings');
+      } else {
+        item['settings'] = norm;
+      }
+      return item;
+    }
+    final typeVal = item.remove('type');
+    if (item.isEmpty) return {'type': typeVal};
+    final norm = sanitizeDialerFragment(item);
+    return {
+      'type': typeVal,
+      if (norm is Map) ...norm.cast<String, dynamic>(),
+    };
+  }
+  return item;
+}
+
+Map<String, dynamic>? _sanitizeFinalmaskUdpItem(Map rawItem) {
+  final item = Map<String, dynamic>.from(rawItem);
+  final ty = (item['type'] ?? '').toString().trim().toLowerCase();
+  if (ty.isEmpty) return null;
+  final delayFields = (ty == 'udphop' || ty == 'udp_hop')
+      ? const ['interval']
+      : (ty == 'turn' ? const ['timeout', 'lifetime', 'idle'] : const <String>[]);
+  if (delayFields.isEmpty) return item;
+  if (item['settings'] is Map) {
+    item['settings'] = _sanitizeFinalmaskDelayFields(
+      Map<String, dynamic>.from(item['settings'] as Map),
+      delayFields,
+    );
+    return item;
+  }
+  return _sanitizeFinalmaskDelayFields(item, delayFields);
+}
+
+/// Нормализует `finalmask` (tcp fragment и задержки udp udphop/turn).
+Map<String, dynamic>? sanitizeDialerFinalmask(Object? raw) {
+  if (raw is! Map) return null;
+  final out = <String, dynamic>{};
+
+  for (final key in const ['tcp', 'udp']) {
+    final section = raw[key];
+    if (section == null) continue;
+    final sanitizer =
+        key == 'tcp' ? _sanitizeFinalmaskTcpItem : _sanitizeFinalmaskUdpItem;
+    if (section is Map) {
+      final clean = sanitizer(section);
+      if (clean != null) out[key] = clean;
+    } else if (section is List) {
+      final items = <Map<String, dynamic>>[];
+      for (final entry in section) {
+        if (entry is! Map) continue;
+        final clean = sanitizer(entry);
+        if (clean != null) items.add(clean);
+      }
+      if (items.isNotEmpty) out[key] = items;
+    }
+  }
+
+  for (final key in const ['quicParams', 'quic_params']) {
+    if (raw[key] is Map) {
+      out[key] = Map<String, dynamic>.from(raw[key] as Map);
+    }
+  }
+
+  return out.isEmpty ? null : out;
+}
+
+/// Санитизирует `fragment`, `tcp_fragment` и `finalmask` на outbound-словаре.
+void sanitizeDialerFragmentOptions(
+  Map<String, dynamic> node, {
+  String? outboundType,
+}) {
+  final ty = (outboundType ?? node['type'] ?? '').toString().trim().toLowerCase();
+  if (node.containsKey('fragment')) {
+    final rawFrag = node['fragment'];
+    if (!(ty == 'openvpn-client' && rawFrag is num)) {
+      final norm = sanitizeDialerFragment(rawFrag);
+      if (norm == null) {
+        node.remove('fragment');
+      } else {
+        node['fragment'] = norm;
+      }
+    }
+  }
+  if (node.containsKey('tcp_fragment')) {
+    final norm = sanitizeDialerFragment(node['tcp_fragment']);
+    if (norm == null) {
+      node.remove('tcp_fragment');
+    } else {
+      node['tcp_fragment'] = norm;
+    }
+  }
+  if (node.containsKey('finalmask')) {
+    final norm = sanitizeDialerFinalmask(node['finalmask']);
+    if (norm == null) {
+      node.remove('finalmask');
+    } else {
+      node['finalmask'] = norm;
+    }
+  }
 }
 
 int? _parseXhttpIntPart(Object? val) {

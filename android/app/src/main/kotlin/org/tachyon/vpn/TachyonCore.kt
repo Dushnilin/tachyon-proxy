@@ -186,6 +186,17 @@ object TachyonCore {
         }
     }
 
+    fun setOwnerLookupServiceSafe(service: TachyonVpnService?): Boolean {
+        if (!loaded) return false
+        return try {
+            setOwnerLookupService(service) == 0
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun applyDeltaSafe(base: ByteArray, patch: ByteArray): ByteArray? {
         if (!loaded) return null
         return try {
@@ -208,6 +219,7 @@ object TachyonCore {
     external fun parseSubscription(payload: String): String?
     external fun setNetworkState(json: String): Int
     external fun setUidPackages(json: String): Int
+    external fun setOwnerLookupService(service: TachyonVpnService?): Int
     external fun applyDelta(base: ByteArray, patch: ByteArray): ByteArray?
     external fun start(config: String, tunFd: Int, protectPath: String, logPath: String): Int
     external fun stop(): Int

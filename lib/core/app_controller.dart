@@ -221,7 +221,7 @@ class AppController extends ChangeNotifier {
   List<String> _nearbyWifiSsids = const [];
 
   /// Версия приложения и состояние встроенного загрузчика обновлений (отдельно ядро, APK, списки).
-  static const String appVersion = '0.3.2';
+  static const String appVersion = '0.3.3';
 
   /// Возвращает `true`, если строка является поддерживаемой зашифрованной ссылкой подписки.
   static bool isEncryptedSubscriptionLink(String raw) {
@@ -3791,7 +3791,18 @@ class AppController extends ChangeNotifier {
   /// «только выбранные» — отмеченные пакеты. В режиме «кроме выбранных» —
   /// наоборот, отмеченные пакеты идут мимо туннеля.
   List<String> get _allowedApps {
-    if (_settings.appsMode == AppsMode.allow) return _settings.appPackages;
+    if (_settings.appsMode == AppsMode.allow) {
+      final set = <String>{..._settings.appPackages};
+      for (final entry in _settings.appRoutes.entries) {
+        if (entry.key.isEmpty || entry.value.isEmpty) continue;
+        if (entry.value == 'direct') {
+          set.remove(entry.key);
+        } else {
+          set.add(entry.key);
+        }
+      }
+      return set.toList(growable: false);
+    }
     return const [];
   }
 

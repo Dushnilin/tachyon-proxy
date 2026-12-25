@@ -11,6 +11,7 @@ import '../../core/app_controller.dart';
 import '../../core/models/app_rules.dart';
 import '../../core/models/runtime_config.dart';
 import '../../core/services/core_bridge.dart';
+import '../profiles/custom_balancer_sheet.dart' show showCustomBalancerDialog;
 import '../profiles/profiles_tab.dart' show showCombinedGroupDialog;
 
 /// Экран приложений: раздельное туннелирование по приложениям с иконками и шаблонами.
@@ -61,10 +62,14 @@ class _AppsScreenState extends State<AppsScreen> {
           app.packageName.toLowerCase().contains(q);
     }).toList();
 
-    // Закрепляем приложения с настроенными правилами вверху списка
+    // Закрепляем приложения с настроенными правилами (и отмеченные в глобальном фильтре) вверху списка
     filtered.sort((a, b) {
-      final ra = appRoutes.containsKey(a.packageName) ? 0 : 1;
-      final rb = appRoutes.containsKey(b.packageName) ? 0 : 1;
+      final ra = appRoutes.containsKey(a.packageName)
+          ? 0
+          : (mode != AppsMode.all && selected.contains(a.packageName) ? 1 : 2);
+      final rb = appRoutes.containsKey(b.packageName)
+          ? 0
+          : (mode != AppsMode.all && selected.contains(b.packageName) ? 1 : 2);
       if (ra != rb) return ra.compareTo(rb);
       return a.label.toLowerCase().compareTo(b.label.toLowerCase());
     });
@@ -216,6 +221,19 @@ class _AppsScreenState extends State<AppsScreen> {
               ),
             ),
           ),
+          if (mode != AppsMode.all)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Space.lg, Space.xs, Space.lg, 0),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  mode == AppsMode.allow
+                      ? 'Через туннель пойдут отмеченные приложения (${selected.length}) и приложения с точечными правилами'
+                      : 'Исключено из туннеля: ${selected.length}',
+                  style: TextStyle(fontSize: 11.5, color: tokens.muted),
+                ),
+              ),
+            ),
           const SizedBox(height: Space.sm),
           Builder(
             builder: (context) {
@@ -274,6 +292,7 @@ class _AppsScreenState extends State<AppsScreen> {
                             app: app,
                             controller: controller,
                             bridge: controller.bridge,
+                            mode: mode,
                             selected: selected.contains(app.packageName),
                             route: appRoutes[app.packageName],
                             onToggle: () => controller.toggleApp(app.packageName),
@@ -380,6 +399,7 @@ class _AppTile extends StatelessWidget {
     required this.app,
     required this.controller,
     required this.bridge,
+    required this.mode,
     required this.selected,
     required this.onToggle,
     required this.onRoute,
@@ -389,6 +409,7 @@ class _AppTile extends StatelessWidget {
   final InstalledApp app;
   final AppController controller;
   final CoreBridge bridge;
+  final AppsMode mode;
   final bool selected;
   final String? route;
   final VoidCallback onToggle;
@@ -414,7 +435,9 @@ class _AppTile extends StatelessWidget {
     final current = route;
 
     Color routeColor(String r) {
-      if (r.startsWith('sub:') || r.startsWith('profile:')) {
+      if (r.startsWith('sub:') ||
+          r.startsWith('profile:') ||
+          r.startsWith('bal:')) {
         return tokens.accent;
       }
       return switch (r) {
@@ -429,7 +452,8 @@ class _AppTile extends StatelessWidget {
     final pinnedLabel =
         current != null ? resolveRouteTargetLabel(controller, current) : null;
     final hasTargets = controller.settings.visibleSubscriptions.isNotEmpty ||
-        controller.settings.visibleProfiles.isNotEmpty;
+        controller.settings.visibleProfiles.isNotEmpty ||
+        controller.settings.customBalancers.isNotEmpty;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: Space.sm),
@@ -440,6 +464,13 @@ class _AppTile extends StatelessWidget {
           children: [
             Row(
               children: [
+                if (mode != AppsMode.all)
+                  Checkbox(
+                    value: selected,
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onChanged: (_) => onToggle(),
+                  ),
                 _AppIcon(
                   packageName: app.packageName,
                   label: app.label,
@@ -510,6 +541,8 @@ class _AppTile extends StatelessWidget {
                   currentAction: current ?? '',
                   allowClear: true,
                   onCreateGroup: () => showCombinedGroupDialog(context, controller),
+                  onCreateBalancer: () =>
+                      showCustomBalancerDialog(context, controller),
                   onSelected: onRoute,
                 ),
                 child: Container(
@@ -529,9 +562,11 @@ class _AppTile extends StatelessWidget {
                   child: Row(
                     children: [
                       Icon(
-                        current != null && current.startsWith('sub:')
-                            ? Icons.workspaces_outline
-                            : Icons.dns_outlined,
+                        current != null && current.startsWith('bal:')
+                            ? Icons.tune_rounded
+                            : (current != null && current.startsWith('sub:')
+                                ? Icons.workspaces_outline
+                                : Icons.dns_outlined),
                         size: 14,
                         color: pinnedLabel != null ? tokens.accent : tokens.faint,
                       ),

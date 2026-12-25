@@ -22,13 +22,16 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.system.OsConstants
 import android.util.Log
 import app.tachyon.tachyon_proxy.MainActivity
 import app.tachyon.tachyon_proxy.R
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -1074,6 +1077,7 @@ class TachyonVpnService : VpnService() {
             runCatching {
                 TachyonCore.updateNetworkState(WifiSsidHelper.collectNetworkStateJson(this))
                 syncUidPackagesToCore()
+                TachyonCore.setOwnerLookupServiceSafe(this)
             }
 
             val coreGen = gen
@@ -1563,6 +1567,7 @@ class TachyonVpnService : VpnService() {
         pausedByWifi = false
         stopWifiWatcher()
         stopNetworkWatcher()
+        runCatching { TachyonCore.setOwnerLookupServiceSafe(null) }
         stopCoreAndTunOnly()
         if (pendingStartCount.get() == 0 && !starting) {
             currentConfig = null
@@ -1586,6 +1591,7 @@ class TachyonVpnService : VpnService() {
         notificationDismissed = false
         stopWifiWatcher()
         stopNetworkWatcher()
+        runCatching { TachyonCore.setOwnerLookupServiceSafe(null) }
         submitLifecycle { stopCoreAndTunOnly() }
         super.onDestroy()
     }
@@ -2031,6 +2037,41 @@ class TachyonVpnService : VpnService() {
         stopVpnForeground()
         stopSelf()
         return false
+    }
+
+    /**
+     * Вызывается из нативного ядра (JNI) для определения UID приложения,
+     * владеющего TCP/UDP-соединением, через штатный API Android 10+ (API 29+).
+     */
+    @Suppress("unused")
+    fun findConnectionOwnerUid(
+        protocol: Int,
+        srcIp: String,
+        srcPort: Int,
+        dstIp: String,
+        dstPort: Int,
+    ): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return -1
+        val localAddr = runCatching { InetAddress.getByName(srcIp) }.getOrNull() ?: return -1
+        val remoteAddr = runCatching { InetAddress.getByName(dstIp) }.getOrNull() ?: return -1
+        val local = InetSocketAddress(localAddr, srcPort.coerceIn(0, 65535))
+        val remote = InetSocketAddress(remoteAddr, dstPort.coerceIn(0, 65535))
+        val uid = runCatching { cm.getConnectionOwnerUid(protocol, local, remote) }.getOrDefault(-1)
+        if (uid >= 0) return uid
+        if (protocol == OsConstants.IPPROTO_UDP && dstPort != 0) {
+            val wildcard = if (localAddr is Inet6Address) "::" else "0.0.0.0"
+            val anyRemote = runCatching {
+                InetSocketAddress(InetAddress.getByName(wildcard), 0)
+            }.getOrNull()
+            if (anyRemote != null) {
+                val fallback = runCatching {
+                    cm.getConnectionOwnerUid(protocol, local, anyRemote)
+                }.getOrDefault(-1)
+                if (fallback >= 0) return fallback
+            }
+        }
+        return -1
     }
 
     @Suppress("DEPRECATION")
